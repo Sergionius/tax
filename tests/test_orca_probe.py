@@ -50,14 +50,19 @@ def test_orca_runtime_probe_is_executable_and_never_accepts_pairing_code_argumen
     assert "TerminalStreamOpcode" in source
 
 
-@pytest.mark.parametrize("layout", [0, 1], ids=["legacy", "current"])
+@pytest.mark.parametrize("layout", [0, 1, 2], ids=["legacy", "current", "split-transport"])
 @pytest.mark.parametrize("script", [BRIDGE, PROBE], ids=["bridge", "probe"])
 def test_orca_helpers_resolve_in_both_layouts(tmp_path, layout, script):
     root = tmp_path / "Orca.app" / "Contents" / "Resources" / "app.asar.unpacked" / "out"
     for paths in HELPERS:
-        helper = root / paths[layout]
+        helper = root / paths[min(layout, 1)]
+        if layout == 2 and paths == HELPERS[1]:
+            helper = root / "shared/remote-runtime/requests/remote-runtime-subscription-transport.js"
         helper.parent.mkdir(parents=True, exist_ok=True)
         helper.write_text("module.exports = { parsePairingCode: () => null };\n", encoding="utf-8")
+    if layout == 2 and script == PROBE:
+        unary = root / "shared/remote-runtime/requests/remote-runtime-request-socket.js"
+        unary.write_text("module.exports = {};\n", encoding="utf-8")
     credential = tmp_path / "pairing"
     credential.write_text("invalid", encoding="utf-8")
     credential.chmod(0o600)

@@ -71,19 +71,28 @@ function resolveOrcaModules() {
     }
     fail(`Orca ${current} (or ${legacy}) is unavailable in ${appPath}; runtime is incompatible`);
   };
+  const modernTransport = fs.existsSync(path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js'));
   const currentClient = fs.existsSync(path.join(root, 'shared/remote-runtime/remote-runtime-client.js'));
   return {
     pairing: requireFrom('shared/pairing.js', 'shared/remote-runtime/pairing/pairing.js'),
-    remoteClient: requireFrom('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
+    remoteClient: modernTransport
+      ? require(path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js'))
+      : requireFrom('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
+    unaryClient: modernTransport
+      ? require(path.join(root, 'shared/remote-runtime/requests/remote-runtime-request-socket.js'))
+      : null,
     streamProtocol: requireFrom('shared/terminal-stream-protocol.js', 'shared/terminal/stream/terminal-stream-protocol.js'),
+    modernTransport,
     currentClient,
   };
 }
 
 function connectionFor(modules, pairing) {
-  return modules.currentClient
-    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
-    : pairing;
+  return modules.modernTransport
+    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { kind: 'token', deviceToken: pairing.deviceToken }, ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}) }
+    : modules.currentClient
+      ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
+      : pairing;
 }
 
 function pairingCode(args) {
@@ -98,7 +107,9 @@ function pairingCode(args) {
 }
 
 async function remoteCall(modules, pairing, method, params = {}) {
-  const response = await modules.remoteClient.sendRemoteRuntimeRequest(pairing, method, params, 15_000);
+  const response = modules.modernTransport
+    ? await modules.unaryClient.sendRemoteRuntimeRequestOnSocket(pairing, method, params, 15_000)
+    : await modules.remoteClient.sendRemoteRuntimeRequest(pairing, method, params, 15_000);
   if (!response || response.ok !== true) {
     const detail = response?.error?.message || `${method} failed`;
     throw new Error(detail);
@@ -162,7 +173,9 @@ async function stream(args, modules) {
     subscription?.close();
   };
 
-  subscription = await modules.remoteClient.subscribeRemoteRuntimeRequest(
+  subscription = await (modules.modernTransport
+    ? modules.remoteClient.subscribeRemoteRuntimeTransport
+    : modules.remoteClient.subscribeRemoteRuntimeRequest)(
     connectionFor(modules, pairing),
     'terminal.multiplex',
     {},

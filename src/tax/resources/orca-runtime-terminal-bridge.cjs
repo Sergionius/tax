@@ -42,11 +42,15 @@ function loadModules() {
     }
     fatal(`Orca protocol helper is unavailable: ${current} (or ${legacy})`);
   };
+  const modernTransport = path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js');
   const currentClient = fs.existsSync(path.join(root, 'shared/remote-runtime/remote-runtime-client.js'));
   return {
     pairing: load('shared/pairing.js', 'shared/remote-runtime/pairing/pairing.js'),
-    client: load('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
+    client: fs.existsSync(modernTransport)
+      ? require(modernTransport)
+      : load('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
     protocol: load('shared/terminal-stream-protocol.js', 'shared/terminal/stream/terminal-stream-protocol.js'),
+    modernTransport: fs.existsSync(modernTransport),
     currentClient,
   };
 }
@@ -66,9 +70,11 @@ async function main() {
   const modules = loadModules();
   const pairing = modules.pairing.parsePairingCode(readPairing(args.pairingCodeFile));
   if (!pairing) fatal('invalid Orca pairing code');
-  const connection = modules.currentClient
-    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
-    : pairing;
+  const connection = modules.modernTransport
+    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { kind: 'token', deviceToken: pairing.deviceToken }, ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}) }
+    : modules.currentClient
+      ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
+      : pairing;
 
   const protocol = modules.protocol;
   const opcodes = protocol.TerminalStreamOpcode;
@@ -91,7 +97,9 @@ async function main() {
     setImmediate(() => process.exit(0));
   };
 
-  subscription = await modules.client.subscribeRemoteRuntimeRequest(
+  subscription = await (modules.modernTransport
+    ? modules.client.subscribeRemoteRuntimeTransport
+    : modules.client.subscribeRemoteRuntimeRequest)(
     connection,
     'terminal.multiplex',
     {},
