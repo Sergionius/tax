@@ -2,6 +2,20 @@ import SwiftUI
 import SwiftTerm
 import UIKit
 
+/// SwiftTerm installs a second pan recognizer after text is selected. Without
+/// a failure dependency it competes with UIScrollView's pan and drags the
+/// selection instead of scrolling through terminal history.
+private final class ScrollFirstTerminalView: SwiftTerm.TerminalView {
+    override func addGestureRecognizer(_ gestureRecognizer: UIGestureRecognizer) {
+        if let selectionPan = gestureRecognizer as? UIPanGestureRecognizer,
+           selectionPan !== panGestureRecognizer,
+           hasActiveSelection {
+            selectionPan.require(toFail: panGestureRecognizer)
+        }
+        super.addGestureRecognizer(gestureRecognizer)
+    }
+}
+
 struct SwiftTermTerminalView: UIViewRepresentable {
     let pipeline: TerminalRenderPipeline
 
@@ -13,7 +27,7 @@ struct SwiftTermTerminalView: UIViewRepresentable {
         let font = UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         var options = TerminalOptions.default
         options.scrollback = 5000
-        let view = SwiftTerm.TerminalView(frame: .zero, font: font, options: options)
+        let view = ScrollFirstTerminalView(frame: .zero, font: font, options: options)
         view.isOpaque = false
         view.backgroundColor = .clear
         view.nativeBackgroundColor = UIColor(red: 16 / 255, green: 17 / 255, blue: 20 / 255, alpha: 1)
