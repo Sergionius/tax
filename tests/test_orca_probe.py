@@ -76,3 +76,53 @@ def test_orca_helpers_resolve_in_both_layouts(tmp_path, layout, script):
     assert result.returncode != 0
     assert "invalid Orca pairing code" in result.stdout + result.stderr
     assert "unavailable" not in result.stdout + result.stderr
+
+
+def test_bridge_uses_public_cli_when_stream_helpers_are_missing(tmp_path):
+    app = tmp_path / "Orca.app"
+    pairing = app / "Contents/Resources/app.asar.unpacked/out/shared/remote-runtime/pairing/pairing.js"
+    pairing.parent.mkdir(parents=True)
+    pairing.write_text("exports.parsePairingCode = code => code === 'orca://pair?fixture=secret' ? {} : null;\n")
+    credential = tmp_path / "pairing"
+    credential.write_text("orca://pair?fixture=secret", encoding="utf-8")
+    credential.chmod(0o600)
+    cli = tmp_path / "orca-cli"
+    cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "assert os.environ['ORCA_PAIRING_CODE'] == 'orca://pair?fixture=secret'\n"
+        "assert 'secret' not in ' '.join(sys.argv)\n"
+        "if sys.argv[2] == 'read':\n"
+        "    print(json.dumps({'ok': True, 'result': {'terminal': {'source': 'screen', 'tail': ['hello', 'world']}}}))\n"
+        "else:\n"
+        "    raise AssertionError('CLI terminal input would expose content in argv')\n",
+        encoding="utf-8",
+    )
+    cli.chmod(0o700)
+    args = ["node", str(BRIDGE), "--terminal", "term_fixture", "--pairing-code-file", str(credential), "--columns", "80", "--rows", "24"]
+    env = {**os.environ, "ORCA_APP_PATH": str(app), "ORCA_CLI_COMMAND": str(cli)}
+    credential.write_text("invalid", encoding="utf-8")
+    invalid = subprocess.run(args, env=env, capture_output=True, text=True, timeout=5)
+    assert invalid.returncode != 0
+    assert "invalid Orca pairing code" in invalid.stdout
+    credential.write_text("orca://pair?fixture=secret", encoding="utf-8")
+    process = subprocess.Popen(
+        args, env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        snapshot = json.loads(process.stdout.readline())
+        assert snapshot["type"] == "snapshot"
+        import base64
+        assert base64.b64decode(snapshot["data_b64"]) == b"hello\nworld"
+        process.stdin.write('{"type":"input","data_b64":"cGluZw=="}\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline())["type"] == "write_unavailable"
+        process.stdin.write('{"type":"close"}\n')
+        process.stdin.flush()
+        assert json.loads(process.stdout.readline())["type"] == "closed"
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
