@@ -1,0 +1,39 @@
+{
+  "formatVersion": 1,
+  "artifact": {
+    "path": "src/tax/resources/orca-transport.cjs",
+    "format": "commonjs",
+    "target": "node24",
+    "sha256": "2ad1bd63dfe3b4c92a6f7863951e85cb89d43b912c0dc890c1dd888437298567",
+    "byteLength": 589466
+  },
+  "orca": {
+    "version": "1.4.310",
+    "commit": "595676ff386d0cff5b47839ee01415d6c3bdf858",
+    "license": "MIT",
+    "sourceArchive": {
+      "url": "https://github.com/stablyai/orca/archive/595676ff386d0cff5b47839ee01415d6c3bdf858.tar.gz",
+      "sha256": "3fae11e9c10a22fadc498330d34a2c13fb36528c98b8e3fb3c77cf8622f916ce"
+    },
+    "entryModules": [
+      "src/shared/remote-runtime/pairing/pairing.ts",
+      "src/shared/remote-runtime/requests/remote-runtime-request-socket.ts",
+      "src/shared/remote-runtime/requests/remote-runtime-subscription-transport.ts",
+      "src/shared/terminal/stream/terminal-stream-protocol.ts"
+    ],
+    "bundledSourceModuleCount": 148,
+    "sourcesSha256": "31bad3be7e410ab35e399892901bded94fe84463077a748786b2c5f6e5468581"
+  },
+  "bundler": {
+    "name": "esbuild",
+    "version": "0.28.2"
+  },
+  "bundledDependencies": {
+    "tweetnacl": "1.0.3",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "licenses": {
+    "path": "src/tax/resources/orca-transport-LICENSES.txt"
+  }
+}

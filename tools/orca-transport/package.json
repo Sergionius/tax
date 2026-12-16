@@ -1,0 +1,18 @@
+{
+  "name": "tax-orca-transport-build",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Rebuild tool for the standalone Orca terminal transport bundled with TAX (src/tax/resources/orca-transport.cjs). Not shipped to TAX users.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "tweetnacl": "1.0.3",
+    "ws": "8.23.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

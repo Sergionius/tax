@@ -63,3 +63,8 @@ logs/
 # Temporary files
 tmp/
 temp/
+
+# Orca transport rebuild tooling (see tools/orca-transport/README.md).
+# The built artifact, manifest, and licenses under src/tax/resources stay tracked.
+tools/orca-transport/node_modules/
+tools/orca-transport/.source/

@@ -1,7 +1,8 @@
 # Third-Party Notices
 
 TAX is licensed under the MIT license (see `LICENSE`). This file covers bundled
-third-party material and the Orca integration, which is not bundled.
+third-party material, including the compiled Orca transport shipped inside the
+Python package.
 
 ## App Icon
 
@@ -59,14 +60,35 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
+## Bundled Orca transport
+
+TAX ships a compiled subset of the [Orca](https://github.com/stablyai/orca)
+source code as `src/tax/resources/orca-transport.cjs`. It is built exclusively
+by `tools/orca-transport` from the pinned upstream sources: release **1.4.310**,
+commit `595676ff386d0cff5b47839ee01415d6c3bdf858`, whose GitHub archive is
+checksum-verified before every build (see
+`tools/orca-transport/README.md` for the rebuild procedure and the manifest
+`src/tax/resources/orca-transport-manifest.json` for recorded checksums). Orca
+is licensed under the MIT license with the following notice; the complete
+upstream license text is kept in
+`src/tax/resources/orca-transport-LICENSES.txt`:
+
+```text
+Copyright (c) 2026 Lovecast Inc.
+```
+
+The artifact additionally bundles the JavaScript libraries the pinned Orca
+modules import at runtime, at exact pinned versions recorded in the manifest:
+`tweetnacl` 1.0.3 (Unlicense), `ws` 8.23.1 (MIT), and `zod` 4.6.7 (MIT).
+Their full license texts are also collected in
+`src/tax/resources/orca-transport-LICENSES.txt`.
+
 ## Orca integration
 
 TAX integrates with the user's locally installed Orca app through TAX-owned
-code only: `src/tax/orca_runtime.py` (Mac-side adapter) and
-`src/tax/resources/orca-runtime-terminal-bridge.cjs` (terminal bridge). No Orca
-source code, modules, or assets are bundled with, extracted into, or
-redistributed by TAX. At runtime the bridge and the probe script load Orca
-protocol helpers directly from the user's own installed Orca build; a missing
-helper or an incompatible wire contract produces an explicit compatibility
-failure. See `docs/orca-runtime-compatibility.md` for the compatibility
-contract.
+code: `src/tax/orca_runtime.py` (Mac-side adapter),
+`src/tax/resources/orca-runtime-terminal-bridge.cjs` (terminal bridge), and the
+bundled transport artifact described above. No other Orca source code, modules,
+or assets are bundled with, extracted into, or redistributed by TAX, and TAX
+never executes Orca's own build or install scripts. See
+`docs/orca-runtime-compatibility.md` for the compatibility contract.
