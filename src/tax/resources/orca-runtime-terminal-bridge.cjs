@@ -3,13 +3,15 @@
 
 // Private Orca terminal protocol bridge. Its stdout is NDJSON consumed only by
 // tax-agent; terminal bytes are base64 and are never written to diagnostics.
+//
+// Pairing, transport, and terminal stream helpers all come from the standalone
+// bundle shipped next to this bridge (orca-transport.cjs). Nothing is loaded
+// from the installed Orca app, and there is deliberately no text or CLI
+// fallback when the bundle is missing or damaged.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
-const execFileAsync = promisify(execFile);
 
 const CONTROL_STREAM_ID = 0;
 const TERMINAL_STREAM_ID = 1;
@@ -35,27 +37,16 @@ function parseArgs(argv) {
   return result;
 }
 
-function loadModules() {
-  const app = process.env.ORCA_APP_PATH || '/Applications/Orca.app';
-  const root = path.join(app, 'Contents', 'Resources', 'app.asar.unpacked', 'out');
-  const load = (legacy, current) => {
-    for (const relative of [current, legacy]) {
-      const target = path.join(root, relative);
-      if (fs.existsSync(target)) return require(target);
-    }
-    return null;
-  };
-  const modernTransport = path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js');
-  const currentClient = fs.existsSync(path.join(root, 'shared/remote-runtime/remote-runtime-client.js'));
-  return {
-    pairing: load('shared/pairing.js', 'shared/remote-runtime/pairing/pairing.js'),
-    client: fs.existsSync(modernTransport)
-      ? require(modernTransport)
-      : load('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
-    protocol: load('shared/terminal-stream-protocol.js', 'shared/terminal/stream/terminal-stream-protocol.js'),
-    modernTransport: fs.existsSync(modernTransport),
-    currentClient,
-  };
+function loadTransport() {
+  // Resolved relative to this bridge, so it works from the repository, the
+  // development wrapper, and the installed wheel alike; no NODE_PATH, external
+  // node_modules, or installed Orca is involved.
+  const transportPath = path.join(__dirname, 'orca-transport.cjs');
+  try {
+    return { transport: require(transportPath) };
+  } catch (error) {
+    return { transportPath, error };
+  }
 }
 
 function readPairing(file) {
@@ -68,115 +59,26 @@ function emit(event) {
   process.stdout.write(`${JSON.stringify(event)}\n`);
 }
 
-// Recent Orca distributions omit the unpacked subscription and stream helpers.
-// Its public CLI still exposes a rendered screen and terminal input. This
-// degraded path refreshes full screens rather than pretending to have raw VT
-// output; credentials are passed in the child environment, never in argv.
-async function cliFallback(args, code) {
-  const executable = process.env.ORCA_CLI_COMMAND || 'orca';
-  const env = { ...process.env, ORCA_PAIRING_CODE: code };
-  // A saved default environment must not override this subscription's pairing.
-  delete env.ORCA_ENVIRONMENT;
-  let closed = false;
-  let busy = false;
-  let pendingForce = false;
-  let failures = 0;
-  let previous;
-  let sequence = 0;
-  const invoke = async (command) => {
-    const { stdout } = await execFileAsync(executable, ['terminal', ...command, '--json'], {
-      env, timeout: 15_000, maxBuffer: 2 * 1024 * 1024,
-    });
-    const response = JSON.parse(stdout);
-    if (!response.ok) throw new Error(response.error?.message || 'Orca terminal command failed');
-    return response.result;
-  };
-  const refresh = async (force = false) => {
-    if (closed) return;
-    if (busy) { pendingForce ||= force; return; }
-    busy = true;
-    try {
-      const result = await invoke(['read', '--terminal', args.terminal, '--screen']);
-      if (closed) return;
-      const screen = result.terminal;
-      if (screen?.source !== 'screen' || !Array.isArray(screen.tail)) {
-        throw new Error('Orca cannot render this terminal screen');
-      }
-      failures = 0;
-      const text = screen.tail.join('\n');
-      if (force || pendingForce || text !== previous) {
-        previous = text;
-        emit({ type: 'snapshot', data_b64: Buffer.from(text, 'utf8').toString('base64'), sequence: ++sequence, columns: args.columns, rows: args.rows });
-      }
-    } catch (error) {
-      if (!closed && ++failures >= 3) {
-        emit({ type: 'error', message: error.message || 'Orca terminal read failed' });
-        finish();
-      }
-    } finally {
-      busy = false;
-      if (!closed && pendingForce) {
-        pendingForce = false;
-        void refresh(true);
-      }
-    }
-  };
-  let timer;
-  const finish = () => {
-    if (closed) return;
-    closed = true;
-    clearInterval(timer);
-    emit({ type: 'closed' });
-    setImmediate(() => process.exit(0));
-  };
-  await refresh(true);
-  if (closed) return;
-  timer = setInterval(() => { void refresh(); }, 1000);
-  const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  input.on('line', async (line) => {
-    let command;
-    try { command = JSON.parse(line); } catch { emit({ type: 'error', message: 'invalid bridge command' }); return; }
-    if (command.type === 'close') finish();
-    else if (command.type === 'snapshot') void refresh(true);
-    else if (command.type === 'resize') {
-      const columns = Number(command.columns);
-      const rows = Number(command.rows);
-      if (!Number.isInteger(columns) || !Number.isInteger(rows) || columns < 1 || rows < 1 || columns > 1000 || rows > 1000) {
-        emit({ type: 'error', message: 'invalid terminal dimensions' });
-        return;
-      }
-      // The CLI has no viewport update API; refresh the rendered screen at
-      // the requested display size without claiming the host PTY was resized.
-      args.columns = columns;
-      args.rows = rows;
-      void refresh(true);
-    } else if (command.type === 'input') {
-      // Orca CLI accepts input only via --text, exposing it in the process
-      // command line. Never pass terminal content (including passwords) there.
-      emit({ type: 'write_unavailable', message: 'Orca CLI fallback is read-only; terminal input requires Orca stream helpers' });
-    } else emit({ type: 'error', message: 'unknown bridge command' });
-  });
-  input.on('close', finish);
-}
-
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const modules = loadModules();
-  const code = readPairing(args.pairingCodeFile);
-  if (!modules.pairing?.parsePairingCode(code)) fatal('invalid Orca pairing code');
-  if (!modules.client || !modules.protocol) {
-    await cliFallback(args, code);
-    return;
+  const loaded = loadTransport();
+  if (!loaded.transport) {
+    fatal(`bundled Orca transport is unavailable at ${loaded.transportPath}: ${loaded.error.message}`);
   }
-  const pairing = modules.pairing.parsePairingCode(code);
+  const code = readPairing(args.pairingCodeFile);
+  const pairing = loaded.transport.parsePairingCode(code);
   if (!pairing) fatal('invalid Orca pairing code');
-  const connection = modules.modernTransport
-    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { kind: 'token', deviceToken: pairing.deviceToken }, ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}) }
-    : modules.currentClient
-      ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
-      : pairing;
+  // The connection pins the endpoint and host public key of the verified
+  // pairing offer; the device token (and paired device id when present)
+  // identifies this paired device to the runtime.
+  const connection = {
+    endpoint: pairing.endpoint,
+    hostPublicKeyB64: pairing.publicKeyB64,
+    credential: { kind: 'token', deviceToken: pairing.deviceToken },
+    ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}),
+  };
 
-  const protocol = modules.protocol;
+  const protocol = loaded.transport;
   const opcodes = protocol.TerminalStreamOpcode;
   let subscription;
   let closed = false;
@@ -197,9 +99,7 @@ async function main() {
     setImmediate(() => process.exit(0));
   };
 
-  subscription = await (modules.modernTransport
-    ? modules.client.subscribeRemoteRuntimeTransport
-    : modules.client.subscribeRemoteRuntimeRequest)(
+  subscription = await protocol.subscribeRemoteRuntimeTransport(
     connection,
     'terminal.multiplex',
     {},
