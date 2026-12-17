@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -12,6 +13,8 @@ FIXTURE = ROOT / "tests" / "fixtures" / "orca-runtime-1.4.188-sanitized.json"
 PROBE = ROOT / "scripts" / "orca-runtime-probe.cjs"
 BRIDGE = ROOT / "src" / "tax" / "resources" / "orca-runtime-terminal-bridge.cjs"
 TRANSPORT = ROOT / "src" / "tax" / "resources" / "orca-transport.cjs"
+MANIFEST = ROOT / "src" / "tax" / "resources" / "orca-transport-manifest.json"
+TRANSPORT_LICENSES = ROOT / "src" / "tax" / "resources" / "orca-transport-LICENSES.txt"
 
 # Export surface the bridge and the probe rely on.
 TRANSPORT_SURFACE = (
@@ -73,9 +76,21 @@ def test_orca_runtime_probe_is_executable_and_never_accepts_pairing_code_argumen
     assert "TerminalStreamOpcode" in source
 
 
+def test_bundled_transport_matches_manifest_checksum_and_includes_licenses():
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    artifact = TRANSPORT.read_bytes()
+
+    assert manifest["artifact"]["sha256"] == hashlib.sha256(artifact).hexdigest()
+    assert manifest["artifact"]["byteLength"] == len(artifact)
+    assert manifest["licenses"]["path"].endswith("orca-transport-LICENSES.txt")
+    assert TRANSPORT_LICENSES.is_file()
+    assert "--- Orca (MIT) ---" in TRANSPORT_LICENSES.read_text(encoding="utf-8")
+    assert "--- tweetnacl 1.0.3" in TRANSPORT_LICENSES.read_text(encoding="utf-8")
+
+
 def test_bundled_transport_loads_standalone_and_exports_bridge_surface(tmp_path):
     # Load the artifact from a copied tree with no installed Orca, no
-    # node_modules, and a scrubbed environment (no NODE_PATH).
+    # node_modules, and a scrubbed environment (no NODE_PATH or NODE_OPTIONS).
     sandbox = tmp_path / "resources"
     sandbox.mkdir()
     artifact = sandbox / "orca-transport.cjs"
@@ -90,7 +105,7 @@ def test_bundled_transport_loads_standalone_and_exports_bridge_surface(tmp_path)
         "if (text !== '\\x1b[31mприв\\u0500\\x07') { console.error('roundtrip mismatch'); process.exit(1); }\n"
         "console.log('ok');\n"
     )
-    env = {k: v for k, v in os.environ.items() if k != "NODE_PATH"}
+    env = {k: v for k, v in os.environ.items() if k not in {"NODE_PATH", "NODE_OPTIONS"}}
     result = subprocess.run(
         ["node", "-e", script, str(artifact), *TRANSPORT_SURFACE],
         capture_output=True,
@@ -115,7 +130,10 @@ def test_scripts_validate_pairing_without_installed_orca(tmp_path, script):
     args += ["--terminal", "term_fixture", "--pairing-code-file", str(credential)]
     if script == BRIDGE:
         args += ["--columns", "80", "--rows", "24"]
-    env = {k: v for k, v in os.environ.items() if k != "ORCA_APP_PATH"}
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE", "NODE_PATH", "NODE_OPTIONS"}
+    }
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
     output = result.stdout + result.stderr
     assert result.returncode != 0
@@ -147,7 +165,11 @@ def test_missing_bundled_transport_is_a_structured_error(tmp_path, script):
     args += ["--terminal", "term_fixture", "--pairing-code-file", str(credential)]
     if script == BRIDGE:
         args += ["--columns", "80", "--rows", "24"]
-    result = subprocess.run(args, capture_output=True, text=True, timeout=30, cwd=tmp_path)
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE", "NODE_PATH", "NODE_OPTIONS"}
+    }
+    result = subprocess.run(args, capture_output=True, text=True, timeout=30, cwd=tmp_path, env=env)
     output = result.stdout + result.stderr
     assert result.returncode != 0
     assert "orca-transport.cjs" in output
@@ -180,7 +202,9 @@ def test_no_orca_cli_is_spawned_on_connection_errors(tmp_path, script):
     if script == BRIDGE:
         args += ["--columns", "80", "--rows", "24"]
     env = {
-        k: v for k, v in os.environ.items() if k not in {"ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE"}
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE", "NODE_PATH", "NODE_OPTIONS"}
     }
     env["PATH"] = f"{stub}{os.pathsep}{env.get('PATH', '')}"
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)

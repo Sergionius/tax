@@ -10,7 +10,11 @@ inside its Python package:
 TAX users never need anything from this directory: the artifact is committed
 to the repository, packaged into the wheel, and loads on a plain Node.js 24
 runtime without `NODE_PATH`, external `node_modules`, installed Orca, Bun,
-TypeScript, or npm. Only TAX developers rebuilding the transport use this tool.
+TypeScript, or npm. A normal pip/pipx install uses the Python dependencies
+declared by TAX and the Node.js 24 runtime to launch the bridge; it does not
+install npm packages, download Orca sources, or run this build. Only TAX
+developers updating the pinned transport use this tool and its build-time npm
+dependencies.
 
 ## What is bundled
 
@@ -51,6 +55,13 @@ npm install     # once; needs network, creates package-lock.json-pinned node_mod
 npm run build   # needs network only if .source/ has no verified archive yet
 ```
 
+The dependencies in `package.json` and `package-lock.json` are developer-only
+build inputs, not dependencies of the installed TAX package. The pinned Orca
+source archive, its checksum, the import closure, dependency versions, output
+artifact checksum, and bundled license notices are reviewed and committed as
+one update. The manifest checksum is checked by tests and by the installed-wheel
+CI smoke test.
+
 Every `npm run build`:
 
 1. verifies the installed dependency versions against the exact pins;
@@ -70,10 +81,10 @@ tooling change. `.source/` and `node_modules/` are gitignored.
 
 ## Updating the pinned Orca version
 
-1. Choose the target release and note its release commit.
+1. Choose the target release and note its release commit; review the upstream source changes and the exact runtime import/dependency closure.
 2. Update `ORCA_VERSION`, `ORCA_COMMIT`, and `ORCA_SOURCE_ARCHIVE_SHA256` in
    `build.mjs` (hash of the GitHub commit tarball), plus the import paths in
    `entry.ts` and the dependency pins if Orca's own dependency versions moved.
-3. Run `npm run build`, review the artifact diff for unexpected code, and
-   re-run the compatibility smoke checks in `docs/orca-runtime-compatibility.md`.
-4. Commit the artifact, manifest, licenses, and tooling updates together.
+3. Run `npm run build`; review the artifact diff for unexpected code, dependency changes, license notices, and the regenerated checksum manifest.
+4. Re-run the compatibility smoke checks in `docs/orca-runtime-compatibility.md` and the package tests that verify the wheel and sdist.
+5. Commit the artifact, manifest, licenses, and tooling updates together.
