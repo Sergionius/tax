@@ -92,12 +92,12 @@ The adapter depends on a compatible installed Orca version. The pinned-build tab
 
 After every Orca update:
 
-1. update the version, commit, and daemon protocol row above;
-2. run inventory and confirm open workspaces/terminals match `orca worktree ps` and `orca terminal list`;
-3. subscribe to a fixture terminal and confirm a complete snapshot;
-4. emit a unique line in that PTY and confirm it arrives once as incremental output;
-5. interrupt the connection and confirm a new subscription starts from a fresh snapshot;
-6. launch one saved Quick Command of each type and confirm the terminal command runs in the new terminal and the agent prompt opens;
+1. run inventory and confirm open workspaces/terminals match `orca worktree ps` and `orca terminal list`;
+2. run `tax remote-smoke`; it creates and closes its own temporary terminal, subscribes with a 40×20 viewport, waits for the registered initial snapshot, sends binary input, and checks a unique incremental marker with ANSI/UTF-8 intact;
+3. confirm the binary resize event and `stty size` both report the requested PTY dimensions, then confirm a second subscription to that terminal receives a fresh generation and snapshot;
+4. separately interrupt the relay connection and confirm the host lifecycle resubscribes from a new snapshot—`remote-smoke`'s same-session resubscribe does not simulate a transport interruption;
+5. launch one saved Quick Command of each type and confirm the terminal command runs in the new terminal and the agent prompt opens;
+6. only after running the checks against a real Orca release, add or update its row in the pinned-build table; a passing unit test or package smoke is not evidence of private-runtime compatibility;
 7. regenerate only sanitized fixtures.
 
 Never commit runtime metadata, device tokens, pairing URLs, public/private key material, absolute user paths, terminal output, or command contents.

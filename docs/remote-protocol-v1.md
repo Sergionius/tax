@@ -60,7 +60,7 @@ Before iOS is available, validate the full encrypted path with:
 tax remote-smoke --host-id mac-main --device-id iphone-main --start-pi
 ```
 
-The smoke creates a real Orca terminal, subscribes to its initial snapshot, sends a unique command, verifies its incremental output, optionally starts `pi`, sends Ctrl-C, and closes the fixture terminal. Input uses a stable `operation_id` and is acknowledged only after the Mac Runtime call succeeds. Ambiguous input is not automatically repeated.
+The smoke creates a real Orca terminal, subscribes with a 40×20 mobile viewport, and waits for the registered stream's initial `SNAPSHOT`. It sends input only as binary `TerminalOpcode.INPUT` frames on channel 2; it never uses the one-shot control `terminal.input` RPC. A safe `printf` command assembles a unique marker from separate fragments so the echoed command cannot contain the marker contiguously, then the client verifies that the marker arrives in incremental `OUTPUT` after the snapshot, with ANSI escapes and UTF-8 intact. It next sends a binary `RESIZE`, waits for the matching `terminal.resized` event, and checks the PTY's `stty size` output. A second subscription to the same terminal must provide a new stream/generation and another initial snapshot. `--start-pi` optionally starts Pi over binary input and sends Ctrl-C. The created terminal is closed in `finally`; diagnostics contain no terminal output or credentials. Ambiguous input is never automatically repeated.
 
 ## Push deep links and app lifecycle
 
