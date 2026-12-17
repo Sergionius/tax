@@ -141,7 +141,9 @@ class OrcaLocalRPCTransport:
         try:
             metadata = json.loads((self.user_data_path / "orca-runtime.json").read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
-            raise OrcaRuntimeError("runtime_unavailable", "Orca runtime metadata is unavailable", retryable=True) from error
+            raise OrcaRuntimeError(
+                "runtime_unavailable", "Orca runtime metadata is unavailable", retryable=True
+            ) from error
         transports = metadata.get("transports") or [metadata.get("transport")]
         transport = next(
             (item for item in transports if isinstance(item, dict) and item.get("kind") in {"unix", "named-pipe"}),
@@ -154,10 +156,13 @@ class OrcaLocalRPCTransport:
     def request(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         metadata = self._metadata()
         request_id = str(uuid.uuid4())
-        payload = json.dumps(
-            {"id": request_id, "authToken": metadata["authToken"], "method": method, "params": params or {}},
-            separators=(",", ":"),
-        ).encode() + b"\n"
+        payload = (
+            json.dumps(
+                {"id": request_id, "authToken": metadata["authToken"], "method": method, "params": params or {}},
+                separators=(",", ":"),
+            ).encode()
+            + b"\n"
+        )
         endpoint = metadata["localTransport"]["endpoint"]
         buffer = bytearray()
         try:
@@ -181,7 +186,9 @@ class OrcaLocalRPCTransport:
                         if frame.get("_keepalive") is True:
                             continue
                         if frame.get("id") != request_id:
-                            raise OrcaRuntimeError("invalid_runtime_response", "Orca Runtime returned a mismatched response")
+                            raise OrcaRuntimeError(
+                                "invalid_runtime_response", "Orca Runtime returned a mismatched response"
+                            )
                         if frame.get("ok") is not True:
                             error = frame.get("error") if isinstance(frame.get("error"), dict) else {}
                             raise OrcaRuntimeError(
@@ -192,19 +199,38 @@ class OrcaLocalRPCTransport:
         except OrcaRuntimeError:
             raise
         except (OSError, TimeoutError, json.JSONDecodeError) as error:
-            raise OrcaRuntimeError("runtime_unavailable", "Could not communicate with Orca Runtime", retryable=True) from error
+            raise OrcaRuntimeError(
+                "runtime_unavailable", "Could not communicate with Orca Runtime", retryable=True
+            ) from error
         raise OrcaRuntimeError("runtime_unavailable", "Orca Runtime closed before responding", retryable=True)
 
 
 class OrcaTerminalSubscription:
-    def __init__(self, terminal_id: str, pairing_code_file: Path, columns: int, rows: int, bridge_path: Path = DEFAULT_PROBE_BRIDGE):
+    def __init__(
+        self,
+        terminal_id: str,
+        pairing_code_file: Path,
+        columns: int,
+        rows: int,
+        bridge_path: Path = DEFAULT_PROBE_BRIDGE,
+    ):
         if not 1 <= columns <= 1000 or not 1 <= rows <= 1000:
             raise ValueError("terminal dimensions must be between 1 and 1000")
         self.terminal_id = terminal_id
         self._closed = False
         self._write_lock = threading.Lock()
         self._process = subprocess.Popen(
-            [str(bridge_path), "--terminal", terminal_id, "--pairing-code-file", str(pairing_code_file), "--columns", str(columns), "--rows", str(rows)],
+            [
+                str(bridge_path),
+                "--terminal",
+                terminal_id,
+                "--pairing-code-file",
+                str(pairing_code_file),
+                "--columns",
+                str(columns),
+                "--rows",
+                str(rows),
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -256,6 +282,11 @@ class OrcaTerminalSubscription:
             if kind == "closed":
                 self._closed = True
                 return
+        # The bridge died (or its stdout ended) without a proper termination
+        # event; report closure exactly once so consumers never wait forever.
+        if not self._closed:
+            self._closed = True
+            yield TerminalEvent("closed", self.terminal_id)
 
     def send_input(self, data: bytes) -> bool:
         return self._command("input", data_b64=base64.b64encode(data).decode("ascii"))
@@ -269,14 +300,18 @@ class OrcaTerminalSubscription:
         return self._command("snapshot")
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._command("close")
-        self._closed = True
+        if not self._closed:
+            self._command("close")
+            self._closed = True
         try:
             self._process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             self._process.terminate()
+            try:
+                self._process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
 
 
 class OrcaRuntimeAdapter:

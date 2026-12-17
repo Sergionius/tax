@@ -166,9 +166,7 @@ def test_no_orca_cli_is_spawned_on_connection_errors(tmp_path, script):
     stub.mkdir()
     marker = tmp_path / "cli-invoked.marker"
     (stub / "orca").write_text(
-        "#!/bin/sh\n"
-        f"echo \"$@\" >> '{marker}'\n"
-        "exit 3\n",
+        f"#!/bin/sh\necho \"$@\" >> '{marker}'\nexit 3\n",
         encoding="utf-8",
     )
     (stub / "orca").chmod(0o755)
@@ -182,9 +180,7 @@ def test_no_orca_cli_is_spawned_on_connection_errors(tmp_path, script):
     if script == BRIDGE:
         args += ["--columns", "80", "--rows", "24"]
     env = {
-        k: v
-        for k, v in os.environ.items()
-        if k not in {"ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE"}
+        k: v for k, v in os.environ.items() if k not in {"ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE"}
     }
     env["PATH"] = f"{stub}{os.pathsep}{env.get('PATH', '')}"
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30)
@@ -192,3 +188,25 @@ def test_no_orca_cli_is_spawned_on_connection_errors(tmp_path, script):
     assert result.returncode != 0
     assert "Could not connect" in output or "unavailable" in output
     assert not marker.exists()
+
+
+def test_bridge_stream_contract_is_binary_mobile_and_watchdogged():
+    # Structural guard for the streaming contract: mobile client declaration,
+    # capability-gated binary acks, resync snapshot requests, watchdogs for
+    # subscription readiness and the initial snapshot, and no CLI anywhere.
+    source = BRIDGE.read_text(encoding="utf-8")
+
+    assert "type: 'mobile'" in source
+    assert "ackOutput: 1" in source and "writeUnavailable: 1" in source
+    assert "opcodes.Ack" in source
+    assert "opcodes.SnapshotRequest" in source
+    assert "opcodes.Input" in source and "opcodes.Resize" in source
+    assert "was not confirmed in time" in source
+    assert "was not delivered in time" in source
+    assert "child_process" not in source
+    assert "orca terminal" not in source
+    assert "cliFallback" not in source
+
+    probe = PROBE.read_text(encoding="utf-8")
+    assert "orca terminal" not in probe
+    assert "opcodes.SnapshotRequest" in probe

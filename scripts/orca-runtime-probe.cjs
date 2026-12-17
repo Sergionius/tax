@@ -142,19 +142,33 @@ async function stream(args, transport) {
 
   const protocol = transport;
   const opcodes = protocol.TerminalStreamOpcode;
-  let subscription;
+  let subscription = null;
+  let queuedFrames = [];
   let snapshotChunks = [];
   let snapshotInfo = null;
   let ended = false;
 
-  const send = (streamId, opcode, payload = new Uint8Array()) => subscription?.sendBinary(
-    protocol.encodeTerminalStreamFrame({ opcode, streamId, seq: 0, payload }),
-  );
+  const send = (streamId, opcode, payload = new Uint8Array()) => {
+    if (ended) return false;
+    const bytes = protocol.encodeTerminalStreamFrame({ opcode, streamId, seq: 0, payload });
+    // Callbacks (including `ready`) arrive via socket events, so frames built
+    // before the dial promise resolves must be queued, never dropped.
+    if (!subscription) {
+      queuedFrames.push(bytes);
+      return true;
+    }
+    return subscription.sendBinary(bytes);
+  };
 
   const close = () => {
     if (ended) return;
     ended = true;
-    send(PROBE_STREAM_ID, opcodes.Unsubscribe);
+    queuedFrames = [];
+    if (subscription) {
+      subscription.sendBinary(
+        protocol.encodeTerminalStreamFrame({ opcode: opcodes.Unsubscribe, streamId: PROBE_STREAM_ID, seq: 0, payload: new Uint8Array() }),
+      );
+    }
     subscription?.close();
   };
 
@@ -193,14 +207,26 @@ async function stream(args, transport) {
         } else if (frame.opcode === opcodes.SnapshotChunk) {
           snapshotChunks.push(Buffer.from(frame.payload));
         } else if (frame.opcode === opcodes.SnapshotEnd) {
-          process.stderr.write(`[tax-orca-probe] snapshot ${snapshotInfo?.cols || 80}x${snapshotInfo?.rows || 24}\n`);
-          process.stdout.write(Buffer.concat(snapshotChunks));
+          const data = Buffer.concat(snapshotChunks);
           snapshotChunks = [];
+          process.stderr.write(`[tax-orca-probe] snapshot ${snapshotInfo?.cols || 80}x${snapshotInfo?.rows || 24}\n`);
+          process.stdout.write(data);
         } else if (frame.opcode === opcodes.Output || frame.opcode === opcodes.OutputSpan) {
-          const output = frame.opcode === opcodes.OutputSpan
-            ? protocol.decodeTerminalStreamJson(frame.payload)?.data || ''
-            : protocol.decodeTerminalStreamText(frame.payload);
-          process.stdout.write(output);
+          let data = null;
+          if (frame.opcode === opcodes.Output) {
+            // Forward raw payload bytes so ANSI, control characters, and
+            // non-UTF-8 bytes survive the diagnostic dump unchanged.
+            data = Buffer.from(frame.payload);
+          } else {
+            const span = protocol.decodeTerminalStreamJson(frame.payload);
+            if (span && typeof span.data === 'string' && typeof span.rawLength === 'number' && Number.isSafeInteger(span.rawLength) && span.rawLength >= 0 && span.transformed === true) {
+              data = Buffer.from(span.data, 'utf8');
+            } else {
+              send(PROBE_STREAM_ID, opcodes.SnapshotRequest, protocol.encodeTerminalStreamJson({}));
+            }
+          }
+          if (data && data.length > 0) process.stdout.write(data);
+          // The probe declares ackOutput, so credit every output payload.
           send(PROBE_STREAM_ID, opcodes.Ack, protocol.encodeTerminalStreamJson({ bytes: frame.payload.byteLength }));
         } else if (frame.opcode === opcodes.Error) {
           process.stderr.write(`[tax-orca-probe] ${protocol.decodeTerminalStreamText(frame.payload)}\n`);
@@ -213,6 +239,13 @@ async function stream(args, transport) {
       onClose: close,
     },
   );
+  if (ended) {
+    subscription.close();
+    return;
+  }
+  const pending = queuedFrames;
+  queuedFrames = [];
+  for (const bytes of pending) subscription.sendBinary(bytes);
 
   await new Promise((resolve) => setTimeout(resolve, args.durationMs));
   close();
