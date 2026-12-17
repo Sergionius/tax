@@ -99,10 +99,10 @@ def test_bundled_transport_loads_standalone_and_exports_bridge_surface(tmp_path)
         "const t = require(process.argv[1]);\n"
         "const missing = process.argv.slice(2).filter(k => t[k] === undefined);\n"
         "if (missing.length) { console.error('missing: ' + missing.join(',')); process.exit(1); }\n"
-        "const frame = t.encodeTerminalStreamFrame({ opcode: t.TerminalStreamOpcode.Output, streamId: 1, seq: 0, payload: t.encodeTerminalStreamText('\\x1b[31mприв\\u0500\\x07') });\n"
+        "const frame = t.encodeTerminalStreamFrame({ opcode: t.TerminalStreamOpcode.Output, streamId: 1, seq: 0, payload: t.encodeTerminalStreamText('\\x1b[31m\u043f\u0440\u0438\u0432\\u0500\\x07') });\n"
         "const decoded = t.decodeTerminalStreamFrame(frame);\n"
         "const text = t.decodeTerminalStreamText(decoded.payload);\n"
-        "if (text !== '\\x1b[31mприв\\u0500\\x07') { console.error('roundtrip mismatch'); process.exit(1); }\n"
+        "if (text !== '\\x1b[31m\u043f\u0440\u0438\u0432\\u0500\\x07') { console.error('roundtrip mismatch'); process.exit(1); }\n"
         "console.log('ok');\n"
     )
     env = {k: v for k, v in os.environ.items() if k not in {"NODE_PATH", "NODE_OPTIONS"}}

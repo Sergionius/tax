@@ -230,7 +230,7 @@ def test_run_remote_smoke_uses_binary_stream_and_cleans_up(monkeypatch):
                             (TERMINAL_CHANNEL, terminal(TerminalOpcode.OUTPUT, frame.stream_id, frame.generation, b"printf command echo")),
                             (TERMINAL_CHANNEL, terminal(TerminalOpcode.OUTPUT, frame.stream_id, frame.generation, b"\x1b[31mTAX_")),
                             (TERMINAL_CHANNEL, terminal(TerminalOpcode.OUTPUT, frame.stream_id, frame.generation, b"REMOTE_" + suffix_match.group(1))),
-                            (TERMINAL_CHANNEL, terminal(TerminalOpcode.OUTPUT, frame.stream_id, frame.generation, " Привет".encode() + b"\x1b[0m\r\n")),
+                            (TERMINAL_CHANNEL, terminal(TerminalOpcode.OUTPUT, frame.stream_id, frame.generation, " \u041f\u0440\u0438\u0432\u0435\u0442".encode() + b"\x1b[0m\r\n")),
                         ]
                     )
                     return
