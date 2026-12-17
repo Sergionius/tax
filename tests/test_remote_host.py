@@ -1,5 +1,8 @@
 import base64
+import threading
 import time
+
+import pytest
 
 from tax.file_service import ScopedFileService
 from tax.orca_runtime import (
@@ -18,8 +21,11 @@ class FakeConnection:
     def __init__(self):
         self.sent = []
         self.closed = False
+        self.fail_channel = None
 
     def send(self, channel, payload):
+        if channel == self.fail_channel:
+            raise RuntimeError("synthetic send failure")
         self.sent.append((channel, payload))
 
     def close(self):
@@ -33,8 +39,11 @@ class FakeStream:
         self.inputs = []
         self.sizes = []
         self.closed = False
+        self.before_iter = None
 
     def __iter__(self):
+        if self.before_iter is not None:
+            self.before_iter()
         yield from self.events
 
     def send_input(self, data):
@@ -59,6 +68,8 @@ class FakeRuntime:
         self.input = []
         self.closed = []
         self.stream = None
+        self.streams = []
+        self.before_stream_events = None
         self.quick_commands = [
             QuickCommand("qc-run", "Status", "global", None, "terminal-command", command="git status"),
             QuickCommand(
@@ -116,6 +127,8 @@ class FakeRuntime:
                 TerminalEvent("output", terminal_id, data=b"incremental"),
             ],
         )
+        self.stream.before_iter = self.before_stream_events
+        self.streams.append(self.stream)
         return self.stream
 
 
@@ -157,6 +170,8 @@ def test_remote_host_forwards_snapshot_output_and_stream_input():
     runtime = FakeRuntime()
     connection = FakeConnection()
     host = RemoteHost(runtime, connection)
+    observed_registration = []
+    runtime.before_stream_events = lambda: observed_registration.append(bool(response_messages(connection)))
 
     host._handle_control(request(MessageType.TERMINAL_SUBSCRIBE, {"terminal_id": "term", "columns": 80, "rows": 24}))
     deadline = time.monotonic() + 2
@@ -167,7 +182,12 @@ def test_remote_host_forwards_snapshot_output_and_stream_input():
         message for message in response_messages(connection) if message.type is MessageType.OPERATION_RESULT
     ).payload
     frames = [TerminalFrame.decode(payload) for channel, payload in connection.sent if channel == TERMINAL_CHANNEL]
+    channels = [channel for channel, _ in connection.sent]
+    assert observed_registration == [True]
+    assert channels[0] == CONTROL_CHANNEL
+    assert channels[1:3] == [TERMINAL_CHANNEL, TERMINAL_CHANNEL]
     assert [frame.opcode for frame in frames] == [TerminalOpcode.SNAPSHOT, TerminalOpcode.OUTPUT]
+    assert [frame.payload for frame in frames] == [b"snapshot", b"incremental"]
     assert [frame.sequence for frame in frames] == [1, 2]
     assert all(frame.generation == subscribed["generation"] for frame in frames)
     assert runtime.viewport == (80, 24)
@@ -194,6 +214,80 @@ def test_remote_host_forwards_snapshot_output_and_stream_input():
     host._handle_terminal_frame(resize_frame.encode())
     assert stream.inputs == [b"pi\r"]
     assert stream.sizes == [(100, 40)]
+
+    stale_input = TerminalFrame(TerminalOpcode.INPUT, subscribed["stream_id"], subscribed["generation"] + 1, 3, b"no\r")
+    host._handle_terminal_frame(stale_input.encode())
+    assert stream.inputs == [b"pi\r"]
+
+
+def test_remote_host_resubscribe_drops_delayed_old_stream_events():
+    runtime = FakeRuntime()
+    connection = FakeConnection()
+    host = RemoteHost(runtime, connection)
+    release_old_stream = threading.Event()
+    runtime.before_stream_events = lambda: release_old_stream.wait(timeout=5)
+
+    host._handle_control(
+        request(MessageType.TERMINAL_SUBSCRIBE, {"terminal_id": "term", "columns": 80, "rows": 24}, request_id="first")
+    )
+    old_stream = runtime.streams[0]
+    runtime.before_stream_events = None
+    try:
+        host._handle_control(
+            request(MessageType.TERMINAL_SUBSCRIBE, {"terminal_id": "term", "columns": 90, "rows": 30}, request_id="second")
+        )
+        second_response = next(message for message in response_messages(connection) if message.request_id == "second")
+        release_old_stream.set()
+        deadline = time.monotonic() + 2
+        while len([item for item in connection.sent if item[0] == TERMINAL_CHANNEL]) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        release_old_stream.set()
+
+    terminal_frames = [TerminalFrame.decode(payload) for channel, payload in connection.sent if channel == TERMINAL_CHANNEL]
+    assert old_stream.closed is True
+    assert second_response.payload["stream_id"] != 0
+    assert len(terminal_frames) == 2
+    assert all(frame.stream_id == second_response.payload["stream_id"] for frame in terminal_frames)
+    assert all(frame.generation == second_response.payload["generation"] for frame in terminal_frames)
+
+
+def test_remote_host_drops_old_subscription_events_after_replacement():
+    runtime = FakeRuntime()
+    connection = FakeConnection()
+    host = RemoteHost(runtime, connection)
+    old_stream = FakeStream("term", [])
+    new_stream = FakeStream("term", [])
+    host._subscriptions[1] = old_stream
+    host._stream_terminal_ids[1] = "term"
+    host._stream_generations[1] = 1
+
+    host._close_stream_subscription(1)
+    host._subscriptions[2] = new_stream
+    host._stream_terminal_ids[2] = "term"
+    host._stream_generations[2] = 2
+    old_frame = TerminalFrame(TerminalOpcode.OUTPUT, 1, 1, 1, b"stale").encode()
+
+    assert not host._send_if_subscription_current(1, old_stream, TERMINAL_CHANNEL, old_frame)
+    assert connection.sent == []
+    assert new_stream.closed is False
+
+
+def test_remote_host_releases_prepared_subscription_when_registration_send_fails():
+    runtime = FakeRuntime()
+    connection = FakeConnection()
+    connection.fail_channel = CONTROL_CHANNEL
+    host = RemoteHost(runtime, connection)
+
+    with pytest.raises(RuntimeError, match="synthetic send failure"):
+        host._handle_control(
+            request(MessageType.TERMINAL_SUBSCRIBE, {"terminal_id": "term", "columns": 80, "rows": 24})
+        )
+
+    assert runtime.stream is not None and runtime.stream.closed is True
+    assert not host._subscriptions
+    assert not host._subscription_threads
+    assert not [item for item in connection.sent if item[0] == TERMINAL_CHANNEL]
 
 
 def test_remote_host_control_input_acknowledges_after_runtime_accepts():

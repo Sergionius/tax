@@ -3,16 +3,38 @@
 
 // Private Orca terminal protocol bridge. Its stdout is NDJSON consumed only by
 // tax-agent; terminal bytes are base64 and are never written to diagnostics.
+//
+// Pairing, transport, and terminal stream helpers all come from the standalone
+// bundle shipped next to this bridge (orca-transport.cjs). Nothing is loaded
+// from the installed Orca app, and there is deliberately no text or CLI
+// fallback when the bundle is missing or damaged.
+//
+// Stream contract (verified against Orca 1.4.310, commit
+// 595676ff386d0cff5b47839ee01415d6c3bdf858): the RPC channel delivers
+// {type: 'ready'} then, after
+// the Subscribe control frame, {type: 'subscribed'} with the applied geometry;
+// binary frames then flow on the subscribed slot stream. Snapshots arrive as
+// SnapshotStart (JSON meta, no inline data) + SnapshotChunk* + SnapshotEnd and
+// are forwarded byte-for-byte. Incremental output arrives as Output (raw UTF-8
+// bytes) or OutputSpan ({data, rawLength, transformed} JSON) and is acked with
+// {bytes: payload.byteLength} while the ackOutput capability is declared.
+// Input travels as binary Input frames (UTF-8), never as CLI arguments; write
+// refusals arrive as WriteUnavailable frames and are reported without ending
+// the stream. The host confirms real PTY resizes with Resized frames (or a
+// full snapshot restream when the width changes); ClaimViewport is a
+// desktop-only mechanism that mobile subscribers do not send.
 
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const { execFile } = require('node:child_process');
-const { promisify } = require('node:util');
-const execFileAsync = promisify(execFile);
 
 const CONTROL_STREAM_ID = 0;
 const TERMINAL_STREAM_ID = 1;
+const CONNECT_TIMEOUT_MS = 15_000;
+const SUBSCRIBE_CONFIRM_TIMEOUT_MS = 15_000;
+const INITIAL_SNAPSHOT_TIMEOUT_MS = 20_000;
+const MAX_COLUMNS = 1000;
+const MAX_ROWS = 1000;
 
 function fatal(message) {
   process.stdout.write(`${JSON.stringify({ type: 'error', message })}\n`);
@@ -31,31 +53,22 @@ function parseArgs(argv) {
     else fatal(`unknown or incomplete argument: ${flag}`);
     index += 1;
   }
-  if (!result.terminal || !result.pairingCodeFile || !Number.isInteger(result.columns) || !Number.isInteger(result.rows) || result.columns < 1 || result.rows < 1 || result.columns > 1000 || result.rows > 1000) fatal('terminal, pairing code file, and valid dimensions are required');
+  if (!result.terminal || !result.pairingCodeFile || !Number.isInteger(result.columns) || !Number.isInteger(result.rows) || result.columns < 1 || result.rows < 1 || result.columns > MAX_COLUMNS || result.rows > MAX_ROWS) {
+    fatal('terminal, pairing code file, and valid dimensions are required');
+  }
   return result;
 }
 
-function loadModules() {
-  const app = process.env.ORCA_APP_PATH || '/Applications/Orca.app';
-  const root = path.join(app, 'Contents', 'Resources', 'app.asar.unpacked', 'out');
-  const load = (legacy, current) => {
-    for (const relative of [current, legacy]) {
-      const target = path.join(root, relative);
-      if (fs.existsSync(target)) return require(target);
-    }
-    return null;
-  };
-  const modernTransport = path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js');
-  const currentClient = fs.existsSync(path.join(root, 'shared/remote-runtime/remote-runtime-client.js'));
-  return {
-    pairing: load('shared/pairing.js', 'shared/remote-runtime/pairing/pairing.js'),
-    client: fs.existsSync(modernTransport)
-      ? require(modernTransport)
-      : load('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
-    protocol: load('shared/terminal-stream-protocol.js', 'shared/terminal/stream/terminal-stream-protocol.js'),
-    modernTransport: fs.existsSync(modernTransport),
-    currentClient,
-  };
+function loadTransport() {
+  // Resolved relative to this bridge, so it works from the repository, the
+  // development wrapper, and the installed wheel alike; no NODE_PATH, external
+  // node_modules, or installed Orca is involved.
+  const transportPath = path.join(__dirname, 'orca-transport.cjs');
+  try {
+    return { transport: require(transportPath) };
+  } catch (error) {
+    return { transportPath, error };
+  }
 }
 
 function readPairing(file) {
@@ -64,146 +77,95 @@ function readPairing(file) {
   return fs.readFileSync(file, 'utf8').trim();
 }
 
-function emit(event) {
-  process.stdout.write(`${JSON.stringify(event)}\n`);
-}
-
-// Recent Orca distributions omit the unpacked subscription and stream helpers.
-// Its public CLI still exposes a rendered screen and terminal input. This
-// degraded path refreshes full screens rather than pretending to have raw VT
-// output; credentials are passed in the child environment, never in argv.
-async function cliFallback(args, code) {
-  const executable = process.env.ORCA_CLI_COMMAND || 'orca';
-  const env = { ...process.env, ORCA_PAIRING_CODE: code };
-  // A saved default environment must not override this subscription's pairing.
-  delete env.ORCA_ENVIRONMENT;
-  let closed = false;
-  let busy = false;
-  let pendingForce = false;
-  let failures = 0;
-  let previous;
-  let sequence = 0;
-  const invoke = async (command) => {
-    const { stdout } = await execFileAsync(executable, ['terminal', ...command, '--json'], {
-      env, timeout: 15_000, maxBuffer: 2 * 1024 * 1024,
-    });
-    const response = JSON.parse(stdout);
-    if (!response.ok) throw new Error(response.error?.message || 'Orca terminal command failed');
-    return response.result;
-  };
-  const refresh = async (force = false) => {
-    if (closed) return;
-    if (busy) { pendingForce ||= force; return; }
-    busy = true;
-    try {
-      const result = await invoke(['read', '--terminal', args.terminal, '--screen']);
-      if (closed) return;
-      const screen = result.terminal;
-      if (screen?.source !== 'screen' || !Array.isArray(screen.tail)) {
-        throw new Error('Orca cannot render this terminal screen');
-      }
-      failures = 0;
-      const text = screen.tail.join('\n');
-      if (force || pendingForce || text !== previous) {
-        previous = text;
-        emit({ type: 'snapshot', data_b64: Buffer.from(text, 'utf8').toString('base64'), sequence: ++sequence, columns: args.columns, rows: args.rows });
-      }
-    } catch (error) {
-      if (!closed && ++failures >= 3) {
-        emit({ type: 'error', message: error.message || 'Orca terminal read failed' });
-        finish();
-      }
-    } finally {
-      busy = false;
-      if (!closed && pendingForce) {
-        pendingForce = false;
-        void refresh(true);
-      }
-    }
-  };
-  let timer;
-  const finish = () => {
-    if (closed) return;
-    closed = true;
-    clearInterval(timer);
-    emit({ type: 'closed' });
-    setImmediate(() => process.exit(0));
-  };
-  await refresh(true);
-  if (closed) return;
-  timer = setInterval(() => { void refresh(); }, 1000);
-  const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  input.on('line', async (line) => {
-    let command;
-    try { command = JSON.parse(line); } catch { emit({ type: 'error', message: 'invalid bridge command' }); return; }
-    if (command.type === 'close') finish();
-    else if (command.type === 'snapshot') void refresh(true);
-    else if (command.type === 'resize') {
-      const columns = Number(command.columns);
-      const rows = Number(command.rows);
-      if (!Number.isInteger(columns) || !Number.isInteger(rows) || columns < 1 || rows < 1 || columns > 1000 || rows > 1000) {
-        emit({ type: 'error', message: 'invalid terminal dimensions' });
-        return;
-      }
-      // The CLI has no viewport update API; refresh the rendered screen at
-      // the requested display size without claiming the host PTY was resized.
-      args.columns = columns;
-      args.rows = rows;
-      void refresh(true);
-    } else if (command.type === 'input') {
-      // Orca CLI accepts input only via --text, exposing it in the process
-      // command line. Never pass terminal content (including passwords) there.
-      emit({ type: 'write_unavailable', message: 'Orca CLI fallback is read-only; terminal input requires Orca stream helpers' });
-    } else emit({ type: 'error', message: 'unknown bridge command' });
-  });
-  input.on('close', finish);
-}
+// Strict UTF-8: the runtime replaces invalid sequences, so refusing them here
+// keeps ambiguous bytes off the wire instead of silently corrupting input.
+const strictTextDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const modules = loadModules();
-  const code = readPairing(args.pairingCodeFile);
-  if (!modules.pairing?.parsePairingCode(code)) fatal('invalid Orca pairing code');
-  if (!modules.client || !modules.protocol) {
-    await cliFallback(args, code);
-    return;
+  const loaded = loadTransport();
+  if (!loaded.transport) {
+    fatal(`bundled Orca transport is unavailable at ${loaded.transportPath}: ${loaded.error.message}`);
   }
-  const pairing = modules.pairing.parsePairingCode(code);
+  const code = readPairing(args.pairingCodeFile);
+  const pairing = loaded.transport.parsePairingCode(code);
   if (!pairing) fatal('invalid Orca pairing code');
-  const connection = modules.modernTransport
-    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { kind: 'token', deviceToken: pairing.deviceToken }, ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}) }
-    : modules.currentClient
-      ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
-      : pairing;
+  // The connection pins the endpoint and host public key of the verified
+  // pairing offer; the device token (and paired device id when present)
+  // identifies this paired device to the runtime.
+  const connection = {
+    endpoint: pairing.endpoint,
+    hostPublicKeyB64: pairing.publicKeyB64,
+    credential: { kind: 'token', deviceToken: pairing.deviceToken },
+    ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}),
+  };
 
-  const protocol = modules.protocol;
+  const protocol = loaded.transport;
   const opcodes = protocol.TerminalStreamOpcode;
-  let subscription;
+  let subscription = null;
   let closed = false;
   let subscribed = false;
-  let generation;
-  let snapshotInfo = {};
+  let terminalStreamId = TERMINAL_STREAM_ID;
+  let snapshotInfo = null;
   let snapshotChunks = [];
+  let watchdog = null;
+  // Frames built before the dial promise resolves are queued here: callbacks
+  // (including `ready`) are delivered by socket events, so a Subscribe built
+  // before the subscription object is saved must not be dropped.
+  let queuedFrames = [];
 
-  const send = (streamId, opcode, payload = new Uint8Array()) => Boolean(subscription?.sendBinary(
-    protocol.encodeTerminalStreamFrame({ opcode, streamId, seq: 0, payload }),
-  ));
+  const emit = (event) => {
+    if (closed && event.type !== 'closed') return;
+    process.stdout.write(`${JSON.stringify(event)}\n`);
+  };
+  const send = (streamId, opcode, payload = new Uint8Array()) => {
+    if (closed) return false;
+    const bytes = protocol.encodeTerminalStreamFrame({ opcode, streamId, seq: 0, payload });
+    if (!subscription) {
+      queuedFrames.push(bytes);
+      return true;
+    }
+    return subscription.sendBinary(bytes);
+  };
+  const stopWatchdog = () => {
+    if (watchdog) {
+      clearTimeout(watchdog);
+      watchdog = null;
+    }
+  };
+  const armWatchdog = (message, timeoutMs) => {
+    stopWatchdog();
+    watchdog = setTimeout(() => {
+      watchdog = null;
+      emit({ type: 'error', message });
+      finish();
+    }, timeoutMs);
+    watchdog.unref?.();
+  };
   const finish = () => {
     if (closed) return;
+    const wasSubscribed = subscribed;
+    subscribed = false;
     closed = true;
-    if (subscribed) send(TERMINAL_STREAM_ID, opcodes.Unsubscribe);
+    stopWatchdog();
+    queuedFrames = [];
+    // Unsubscribe releases the host slot; the socket close below releases the
+    // connection itself. Exactly one `closed` event is ever emitted.
+    if (wasSubscribed && subscription) {
+      subscription.sendBinary(
+        protocol.encodeTerminalStreamFrame({ opcode: opcodes.Unsubscribe, streamId: terminalStreamId, seq: 0, payload: new Uint8Array() }),
+      );
+    }
     subscription?.close();
     emit({ type: 'closed' });
     setImmediate(() => process.exit(0));
   };
 
-  subscription = await (modules.modernTransport
-    ? modules.client.subscribeRemoteRuntimeTransport
-    : modules.client.subscribeRemoteRuntimeRequest)(
+  subscription = await protocol.subscribeRemoteRuntimeTransport(
     connection,
     'terminal.multiplex',
     {},
-    15_000,
+    CONNECT_TIMEOUT_MS,
     {
       onResponse(response) {
         if (response?.ok !== true) {
@@ -213,56 +175,96 @@ async function main() {
         }
         const event = response.result;
         if (event?.type === 'ready') {
-          send(CONTROL_STREAM_ID, opcodes.Subscribe, protocol.encodeTerminalStreamJson({
-            streamId: TERMINAL_STREAM_ID,
-            terminal: args.terminal,
-            client: { id: 'tax-agent', type: 'mobile' },
-            viewport: { cols: args.columns, rows: args.rows },
-            capabilities: { ackOutput: 1, outputPause: 1, writeUnavailable: 1 },
-          }));
+          send(
+            CONTROL_STREAM_ID,
+            opcodes.Subscribe,
+            protocol.encodeTerminalStreamJson({
+              streamId: TERMINAL_STREAM_ID,
+              terminal: args.terminal,
+              // Mobile subscriber: Orca fits the PTY to this viewport at
+              // subscribe time and applies later Resize frames to it;
+              // ClaimViewport is a desktop-only mechanism never sent here.
+              client: { id: 'tax-agent', type: 'mobile' },
+              viewport: { cols: args.columns, rows: args.rows },
+              capabilities: { ackOutput: 1, writeUnavailable: 1 },
+            }),
+          );
+          armWatchdog('terminal subscription was not confirmed in time', SUBSCRIBE_CONFIRM_TIMEOUT_MS);
         } else if (event?.type === 'subscribed') {
+          if (!Number.isInteger(event.streamId) || event.streamId < 1) {
+            emit({ type: 'error', message: 'Orca returned an invalid terminal stream id' });
+            finish();
+            return;
+          }
+          terminalStreamId = event.streamId;
           subscribed = true;
-          generation = event.streamGeneration;
+          armWatchdog('initial terminal snapshot was not delivered in time', INITIAL_SNAPSHOT_TIMEOUT_MS);
         } else if (event?.type === 'error') {
           emit({ type: 'error', message: event.message || 'terminal stream failed' });
-        } else if (event?.type === 'end') finish();
+        } else if (event?.type === 'end') {
+          finish();
+        }
       },
       onBinary(bytes) {
         const frame = protocol.decodeTerminalStreamFrame(bytes);
-        if (!frame || frame.streamId !== TERMINAL_STREAM_ID) return;
+        if (!frame || frame.streamId !== terminalStreamId) return;
         if (frame.opcode === opcodes.SnapshotStart) {
-          snapshotInfo = protocol.decodeTerminalStreamJson(frame.payload) || {};
+          // Snapshots are assembled from raw chunk bytes only; ANSI sequences
+          // and control characters are never decoded, stripped, or rebuilt.
+          snapshotInfo = protocol.decodeTerminalStreamJson(frame.payload);
           snapshotChunks = [];
         } else if (frame.opcode === opcodes.SnapshotChunk) {
           snapshotChunks.push(Buffer.from(frame.payload));
         } else if (frame.opcode === opcodes.SnapshotEnd) {
+          const info = snapshotInfo;
+          const data = Buffer.concat(snapshotChunks);
+          snapshotInfo = null;
+          snapshotChunks = [];
+          stopWatchdog();
           emit({
             type: 'snapshot',
-            data_b64: Buffer.concat(snapshotChunks).toString('base64'),
-            generation,
-            sequence: snapshotInfo.seq,
-            columns: snapshotInfo.cols,
-            rows: snapshotInfo.rows,
+            data_b64: data.toString('base64'),
+            sequence: info?.seq,
+            columns: info?.cols,
+            rows: info?.rows,
           });
-          snapshotChunks = [];
         } else if (frame.opcode === opcodes.Output || frame.opcode === opcodes.OutputSpan) {
-          const span = frame.opcode === opcodes.OutputSpan ? protocol.decodeTerminalStreamJson(frame.payload) : null;
-          const output = frame.opcode === opcodes.OutputSpan ? span?.data : protocol.decodeTerminalStreamText(frame.payload);
-          if (typeof output !== 'string') {
-            send(TERMINAL_STREAM_ID, opcodes.SnapshotRequest, protocol.encodeTerminalStreamJson({}));
-            return;
+          let data = null;
+          if (frame.opcode === opcodes.Output) {
+            // Forward the payload bytes exactly as received: snapshots of the
+            // wire already contain whole code points, and raw forwarding keeps
+            // ANSI escapes, control characters, and non-UTF-8 bytes intact.
+            data = Buffer.from(frame.payload);
+          } else {
+            // OutputSpan carries {data, rawLength, transformed}; a malformed
+            // span is a framing fault, so request a resync snapshot instead of
+            // rendering garbage, and keep the flow-control credit balanced.
+            const span = protocol.decodeTerminalStreamJson(frame.payload);
+            if (span && typeof span.data === 'string' && typeof span.rawLength === 'number' && Number.isSafeInteger(span.rawLength) && span.rawLength >= 0 && span.transformed === true) {
+              data = Buffer.from(span.data, 'utf8');
+            } else {
+              send(terminalStreamId, opcodes.SnapshotRequest, protocol.encodeTerminalStreamJson({}));
+            }
           }
-          emit({
-            type: 'output',
-            data_b64: Buffer.from(output, 'utf8').toString('base64'),
-            generation,
-            sequence: frame.seq || undefined,
-          });
-          send(TERMINAL_STREAM_ID, opcodes.Ack, protocol.encodeTerminalStreamJson({ bytes: frame.payload.byteLength }));
+          if (data && data.length > 0) {
+            emit({
+              type: 'output',
+              data_b64: data.toString('base64'),
+              sequence: frame.seq || undefined,
+            });
+          }
+          // Acknowledge with the unit the runtime credits (payload bytes) and
+          // only because this subscriber declared ackOutput.
+          send(terminalStreamId, opcodes.Ack, protocol.encodeTerminalStreamJson({ bytes: frame.payload.byteLength }));
         } else if (frame.opcode === opcodes.Resized) {
+          // Only the runtime emits Resized, and only after the PTY actually
+          // changed size (or re-streamed a snapshot at a new width), so this
+          // event is a confirmed geometry change, never an echo of a request.
           const size = protocol.decodeTerminalStreamJson(frame.payload) || {};
           emit({ type: 'resized', columns: size.cols, rows: size.rows });
         } else if (frame.opcode === opcodes.WriteUnavailable) {
+          // A refused write is not a transport failure: report it once and
+          // keep the stream open; ambiguously delivered input is never resent.
           emit({ type: 'write_unavailable', message: 'Orca rejected terminal input' });
         } else if (frame.opcode === opcodes.Error) {
           emit({ type: 'error', message: protocol.decodeTerminalStreamText(frame.payload) });
@@ -275,6 +277,20 @@ async function main() {
       onClose: finish,
     },
   );
+  if (closed) {
+    // finish() ran while the dial was still in flight.
+    subscription.close();
+    return;
+  }
+  const pending = queuedFrames;
+  queuedFrames = [];
+  for (const bytes of pending) {
+    if (!subscription.sendBinary(bytes)) {
+      emit({ type: 'error', message: 'terminal stream rejected a pending control frame' });
+      finish();
+      return;
+    }
+  }
 
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on('line', (line) => {
@@ -282,24 +298,28 @@ async function main() {
     try { command = JSON.parse(line); } catch { emit({ type: 'error', message: 'invalid bridge command' }); return; }
     if (command.type === 'close') finish();
     else if (command.type === 'snapshot') {
-      send(TERMINAL_STREAM_ID, opcodes.SnapshotRequest, protocol.encodeTerminalStreamJson({}));
+      // Untagged request: the runtime suppresses output already covered by the
+      // snapshot sequence, so the fresh image never doubles applied bytes.
+      send(terminalStreamId, opcodes.SnapshotRequest, protocol.encodeTerminalStreamJson({}));
     } else if (command.type === 'resize') {
       const columns = Number(command.columns);
       const rows = Number(command.rows);
-      if (!Number.isInteger(columns) || !Number.isInteger(rows) || columns < 1 || rows < 1 || columns > 1000 || rows > 1000) {
+      if (!Number.isInteger(columns) || !Number.isInteger(rows) || columns < 1 || rows < 1 || columns > MAX_COLUMNS || rows > MAX_ROWS) {
         emit({ type: 'error', message: 'invalid terminal dimensions' });
         return;
       }
-      send(TERMINAL_STREAM_ID, opcodes.Resize, protocol.encodeTerminalStreamJson({ cols: columns, rows }));
+      send(terminalStreamId, opcodes.Resize, protocol.encodeTerminalStreamJson({ cols: columns, rows }));
     } else if (command.type === 'input') {
       let data;
       try { data = Buffer.from(String(command.data_b64 || ''), 'base64'); } catch { return; }
-      const text = data.toString('utf8');
-      if (Buffer.from(text, 'utf8').compare(data) !== 0) {
+      let text;
+      try {
+        text = strictTextDecoder.decode(data);
+      } catch {
         emit({ type: 'error', message: 'terminal input must be valid UTF-8' });
         return;
       }
-      if (text) send(TERMINAL_STREAM_ID, opcodes.Input, protocol.encodeTerminalStreamText(text));
+      if (text) send(terminalStreamId, opcodes.Input, protocol.encodeTerminalStreamText(text));
     } else emit({ type: 'error', message: 'unknown bridge command' });
   });
   input.on('close', finish);

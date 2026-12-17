@@ -7,6 +7,8 @@ on:
       - 'server/**'
       - 'src/**'
       - 'tests/**'
+      - 'tools/orca-transport/**'
+      - 'README.md'
       - 'pyproject.toml'
       - 'uv.lock'
       - 'server/requirements.txt'
@@ -25,6 +27,8 @@ on:
       - 'server/**'
       - 'src/**'
       - 'tests/**'
+      - 'tools/orca-transport/**'
+      - 'README.md'
       - 'pyproject.toml'
       - 'uv.lock'
       - 'server/requirements.txt'
@@ -80,15 +84,46 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.11'
+      # actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
       - name: Install pinned uv
         run: python -m pip install "uv==${UV_VERSION}"
       - run: uv sync --locked --extra dev
       - run: uv build
+      - name: Verify Orca runtime resources in wheel and sdist
+        run: |
+          python - <<'PY'
+          import glob
+          import tarfile
+          import zipfile
+
+          required = {
+              "tax/resources/orca-runtime-terminal-bridge.cjs",
+              "tax/resources/orca-transport.cjs",
+              "tax/resources/orca-transport-manifest.json",
+              "tax/resources/orca-transport-LICENSES.txt",
+          }
+          wheel, = glob.glob("dist/*.whl")
+          with zipfile.ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+              assert required <= names, f"wheel missing: {sorted(required - names)}"
+              bridge = archive.getinfo("tax/resources/orca-runtime-terminal-bridge.cjs")
+              assert (bridge.external_attr >> 16) & 0o111, "wheel bridge is not executable"
+          sdist, = glob.glob("dist/*.tar.gz")
+          with tarfile.open(sdist) as archive:
+              names = {member.name for member in archive.getmembers()}
+              root = sdist.rsplit("/", 1)[-1].removesuffix(".tar.gz")
+              expected = {f"{root}/src/{name}" for name in required}
+              missing = expected - names
+              assert not missing, f"sdist missing: {sorted(missing)}"
+          PY
       - name: Verify exported requirements match the lock
         run: |
           uv export --no-dev --no-emit-project -o server/requirements.txt
           git diff --exit-code -- server/requirements.txt
-      - name: Install wheel in a clean venv
+      - name: Install wheel in a clean venv and verify bundled Orca transport
         run: |
           python -m venv /tmp/tax-wheel
           /tmp/tax-wheel/bin/pip install dist/*.whl
@@ -96,6 +131,57 @@ jobs:
           /tmp/tax-wheel/bin/tax notify --help
           /tmp/tax-wheel/bin/tax run --help
           /tmp/tax-wheel/bin/tax remote-host --help
+          node --version | grep -E '^v24\.'
+          /tmp/tax-wheel/bin/python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from importlib.resources import files
+          from pathlib import Path
+
+          resources = Path(str(files("tax").joinpath("resources")))
+          bridge = resources / "orca-runtime-terminal-bridge.cjs"
+          transport = resources / "orca-transport.cjs"
+          manifest_path = resources / "orca-transport-manifest.json"
+          licenses = resources / "orca-transport-LICENSES.txt"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          artifact = transport.read_bytes()
+          assert manifest["artifact"]["sha256"] == hashlib.sha256(artifact).hexdigest()
+          assert manifest["artifact"]["byteLength"] == len(artifact)
+          assert licenses.is_file() and licenses.stat().st_size > 0
+          assert os.access(bridge, os.X_OK), "installed terminal bridge lost executable permission"
+
+          env = {key: value for key, value in os.environ.items() if key not in {
+              "NODE_PATH", "NODE_OPTIONS", "ORCA_APP_PATH", "ORCA_CLI_COMMAND", "TAX_ORCA_PAIRING_CODE"
+          }}
+          node_script = (
+              "const t = require(process.argv[1]); "
+              "const expected = ['parsePairingCode', 'subscribeRemoteRuntimeTransport', "
+              "'sendRemoteRuntimeRequestOnSocket', 'TerminalStreamOpcode', "
+              "'encodeTerminalStreamFrame', 'decodeTerminalStreamFrame', "
+              "'encodeTerminalStreamJson', 'decodeTerminalStreamJson', "
+              "'encodeTerminalStreamText', 'decodeTerminalStreamText']; "
+              "const missing = expected.filter(key => t[key] === undefined); "
+              "if (missing.length) { console.error(missing.join(',')); process.exit(1); }"
+          )
+          loaded = subprocess.run(["node", "-e", node_script, str(transport)], env=env, capture_output=True, text=True, timeout=30)
+          assert loaded.returncode == 0, loaded.stderr
+
+          with tempfile.TemporaryDirectory() as directory:
+              workdir = Path(directory)
+              pairing = workdir / "pairing"
+              pairing.write_text("invalid", encoding="utf-8")
+              pairing.chmod(0o600)
+              result = subprocess.run(
+                  [str(bridge), "--terminal", "term_fixture", "--pairing-code-file", str(pairing),
+                   "--columns", "80", "--rows", "24"],
+                  cwd=workdir, env=env, capture_output=True, text=True, timeout=30,
+              )
+              assert result.returncode != 0
+              assert "invalid Orca pairing code" in result.stdout + result.stderr
+          PY
 
   container:
     runs-on: ubuntu-latest

@@ -53,15 +53,15 @@ scripts/orca-runtime-probe.cjs stream \
   --duration-ms 5000
 ```
 
-The probe dynamically loads protocol helpers shipped by the installed Orca build. This is deliberate: a missing helper or changed wire contract produces an explicit compatibility failure instead of silently parsing the wrong protocol.
+The probe uses the same bundled standalone transport (`src/tax/resources/orca-transport.cjs`) as the working terminal bridge. Streaming requires a pairing code; without one, `inventory` still works through the local `orca` CLI and remains credential-free. Stream mode is strictly read-only: it never sends terminal input. A missing or damaged bundle is an explicit failure, never a degraded preview.
 
 ## Mac runtime adapter
 
 `src/tax/orca_runtime.py` is the stable boundary consumed by the future remote host. It exposes tax-owned workspace, terminal, event, and diagnostic models while containing all private Orca method names and response mapping.
 
-Control operations use authenticated local Runtime RPC. Terminal subscriptions normally use the packaged `orca-runtime-terminal-bridge.cjs`, which maintains Orca's E2EE WebSocket and multiplexes snapshot, incremental output, input, resize, and resnapshot frames. The bridge is shipped inside the Python wheel; `scripts/orca-runtime-terminal-bridge.cjs` is a development wrapper. If Orca omits its unpacked streaming helpers, the bridge falls back to one-second polling of the public `orca terminal read --screen` CLI using its protected pairing credential. This is a **read-only, plain-text screen preview**, not a raw terminal stream: terminal input is rejected rather than exposed through CLI arguments, viewport resizing is unavailable, and colors/scrollback are lost. Restore a compatible Orca build for interactive terminal use.
+Control operations use authenticated local Runtime RPC. Terminal subscriptions use the packaged `orca-runtime-terminal-bridge.cjs`, which loads the bundled standalone transport next to itself, maintains Orca's E2EE WebSocket, and multiplexes snapshot, incremental output, input, resize, and resnapshot frames. The bridge is shipped inside the Python wheel; `scripts/orca-runtime-terminal-bridge.cjs` is a development wrapper. Nothing is loaded from the installed Orca app, and there is no CLI polling or text screen preview: a missing or damaged transport bundle is reported as an explicit structured error, and connection failures never spawn the `orca` CLI.
 
-The adapter requires a dedicated Orca pairing code for streaming. Create it through Orca's pairing UI and save it in a mode-0600 file. Do not copy tokens directly from Orca's private device registry. This credential authenticates `tax remote-host` to the local Orca Runtime and is separate from the tax E2EE key introduced in Phase 2.
+The adapter requires a dedicated Orca pairing code for streaming. Create it through Orca's pairing UI and save it in a mode-0600 file. Do not copy tokens directly from Orca's private device registry. This credential authenticates `tax remote-host` to the local Orca Runtime and is separate from the tax E2EE key introduced in Phase 2. The bridge validates the pairing code locally and pins the connection to the offer's endpoint and host public key; the device token (and paired device id when present) identifies the paired device.
 
 Mutating one-shot RPC calls are never retried because a disconnected response has an ambiguous outcome. Read-only calls use bounded exponential backoff. Stream reconnect belongs to the remote host lifecycle: discard the old generation and request a fresh subscription/snapshot rather than replaying input.
 
@@ -84,20 +84,20 @@ Failures are explicit and never silently degraded:
 
 ## Distribution and compatibility
 
-TAX distributes only its own adapter code: `src/tax/orca_runtime.py` and the bundled terminal bridge (`src/tax/resources/orca-runtime-terminal-bridge.cjs`). Orca protocol helpers are not packaged; the bridge and probe load them at runtime from the user's installed Orca build. The legacy `shared/*.js` helper locations and the relocated `shared/remote-runtime/…` and `shared/terminal/stream/…` locations are supported. Newer Orca client helpers also require the parsed pairing offer to be wrapped as a connection with a nested credential.
+TAX distributes its own adapter code (`src/tax/orca_runtime.py`, the terminal bridge `src/tax/resources/orca-runtime-terminal-bridge.cjs`) plus a standalone transport bundle, `src/tax/resources/orca-transport.cjs`, compiled from the pinned Orca sources (release 1.4.310, commit `595676ff386d0cff5b47839ee01415d6c3bdf858`, checksum-verified archive; see `tools/orca-transport/README.md` and `src/tax/resources/orca-transport-manifest.json`). The bundle exposes pairing-code parsing, the streaming subscription transport, single-request clients, and the terminal stream codec with the tweetnacl/ws/zod libraries included, so it loads without installed Orca, external `node_modules`, or `NODE_PATH`. Both the terminal bridge and the probe load this bundle and use one consistent set of pairing, connection, and transport functions from the pinned Orca version; no helpers are loaded from the installed Orca build at runtime. A missing or damaged bundle produces an explicit structured error rather than a silent downgrade.
 
-The adapter depends on a compatible installed Orca version. The pinned-build table above records the only version combinations that have actually been verified; nothing else is guaranteed to work. The private Orca protocol is not a stable interface: any Orca release may rename methods, change framing, or move helpers, and TAX makes no promise of stability for it. A missing streaming helper activates the limited CLI screen preview above; other incompatible wire contracts must fail explicitly. After every Orca update the smoke test below must be re-run.
+The adapter depends on a compatible installed Orca version. The pinned-build table above records the only version combinations that have actually been verified; nothing else is guaranteed to work. The private Orca protocol is not a stable interface: any Orca release may rename methods, change framing, or move helpers, and TAX makes no promise of stability for it. Other incompatible wire contracts must fail explicitly. After every Orca update the smoke test below must be re-run.
 
 ## Update smoke test
 
 After every Orca update:
 
-1. update the version, commit, and daemon protocol row above;
-2. run inventory and confirm open workspaces/terminals match `orca worktree ps` and `orca terminal list`;
-3. subscribe to a fixture terminal and confirm a complete snapshot;
-4. emit a unique line in that PTY and confirm it arrives once as incremental output;
-5. interrupt the connection and confirm a new subscription starts from a fresh snapshot;
-6. launch one saved Quick Command of each type and confirm the terminal command runs in the new terminal and the agent prompt opens;
+1. run inventory and confirm open workspaces/terminals match `orca worktree ps` and `orca terminal list`;
+2. run `tax remote-smoke`; it creates and closes its own temporary terminal, subscribes with a 40×20 viewport, waits for the registered initial snapshot, sends binary input, and checks a unique incremental marker with ANSI/UTF-8 intact;
+3. confirm the binary resize event and `stty size` both report the requested PTY dimensions, then confirm a second subscription to that terminal receives a fresh generation and snapshot;
+4. separately interrupt the relay connection and confirm the host lifecycle resubscribes from a new snapshot—`remote-smoke`'s same-session resubscribe does not simulate a transport interruption;
+5. launch one saved Quick Command of each type and confirm the terminal command runs in the new terminal and the agent prompt opens;
+6. only after running the checks against a real Orca release, add or update its row in the pinned-build table; a passing unit test or package smoke is not evidence of private-runtime compatibility;
 7. regenerate only sanitized fixtures.
 
 Never commit runtime metadata, device tokens, pairing URLs, public/private key material, absolute user paths, terminal output, or command contents.

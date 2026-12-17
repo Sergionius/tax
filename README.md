@@ -50,7 +50,7 @@ The relay receives terminal input/output and file contents only as ciphertext. S
 ## Requirements
 
 - Orca running on a Mac. The Mac must stay powered on and awake (for example with `caffeinate` or Energy settings) whenever you want to connect; the TAX remote host and Orca runtime live there, while the relay runs on your server.
-- Python 3.11+ and pipx for the CLI; Node.js 24+ for the terminal bridge and extension tests. Xcode is required to build the iPhone app.
+- Python 3.11+ and pipx for the CLI; Node.js 24+ to run the bundled terminal bridge and extension tests. The Python package includes the pinned Orca transport, so normal TAX installation does not run `npm install`, download Orca sources, or invoke a bundler. Xcode is required to build the iPhone app.
 - The `tax` CLI on the Mac (`./scripts/install.sh`).
 - The backend deployed on your own server (systemd or Docker Compose; see [`docs/OPERATIONS.md`](docs/OPERATIONS.md)).
 - An iPhone with the tax app. You must build and sign the app yourself with your own Apple Developer team and bundle identifier, and configure your own APNs key: push notifications are tied to the signing identity (the APNs topic is the app's bundle ID), so a prebuilt binary signed by someone else cannot receive your pushes.

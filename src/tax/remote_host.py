@@ -109,11 +109,8 @@ class RemoteHost:
         if self._stop.is_set():
             return
         self._stop.set()
-        for subscription in list(self._subscriptions.values()):
-            subscription.close()
-        self._subscriptions.clear()
-        self._stream_terminal_ids.clear()
-        self._stream_generations.clear()
+        for stream_id in list(self._subscriptions):
+            self._close_stream_subscription(stream_id)
         self.connection.close()
         log_event(
             logger,
@@ -137,6 +134,7 @@ class RemoteHost:
                 self._send(CONTROL_CHANNEL, cached)
                 return
 
+        response_payload: Optional[dict[str, Any]] = None
         try:
             response_payload = self._dispatch(request)
             response = ControlMessage(
@@ -156,7 +154,24 @@ class RemoteHost:
 
         if request.operation_id:
             self.operations.put(request.operation_id, response)
-        self._send(CONTROL_CHANNEL, response)
+        try:
+            self._send(CONTROL_CHANNEL, response)
+        except Exception:
+            # Do not leave a prepared PTY subscription behind if its stream
+            # registration could not be acknowledged to the client.
+            if request.type is MessageType.TERMINAL_SUBSCRIBE and response_payload is not None:
+                stream_id = response_payload.get("stream_id")
+                if isinstance(stream_id, int):
+                    try:
+                        self._close_stream_subscription(stream_id)
+                    except Exception:
+                        # Cleanup must not replace the original transport failure.
+                        logger.warning("failed to clean up terminal subscription after registration send failure")
+            raise
+        if request.type is MessageType.TERMINAL_SUBSCRIBE and response_payload is not None:
+            stream_id = response_payload.get("stream_id")
+            if isinstance(stream_id, int):
+                self._start_terminal_subscription(stream_id)
 
     def _dispatch(self, request: ControlMessage) -> dict[str, Any]:
         payload = request.payload
@@ -280,18 +295,46 @@ class RemoteHost:
         self._generation += 1
         generation = self._generation
         subscription = self.runtime.subscribe_terminal(terminal_id, columns, rows)
-        self._subscriptions[stream_id] = subscription
-        self._stream_terminal_ids[stream_id] = terminal_id
-        self._stream_generations[stream_id] = generation
-        thread = threading.Thread(
-            target=self._forward_terminal_events,
-            args=(stream_id, generation, terminal_id, subscription),
-            name=f"tax-terminal-{stream_id}",
-            daemon=True,
-        )
-        self._subscription_threads[stream_id] = thread
-        thread.start()
+        with self._send_lock:
+            stopping = self._stop.is_set()
+            if not stopping:
+                self._subscriptions[stream_id] = subscription
+                self._stream_terminal_ids[stream_id] = terminal_id
+                self._stream_generations[stream_id] = generation
+        if stopping:
+            subscription.close()
+            raise RuntimeError("remote host is stopping")
         return {"terminal_id": terminal_id, "stream_id": stream_id, "generation": generation}
+
+    def _start_terminal_subscription(self, stream_id: int) -> None:
+        with self._send_lock:
+            subscription = self._subscriptions.get(stream_id)
+            terminal_id = self._stream_terminal_ids.get(stream_id)
+            generation = self._stream_generations.get(stream_id)
+            if subscription is None or terminal_id is None or generation is None:
+                return
+            if self._stop.is_set():
+                should_close = True
+                start_failed = False
+            else:
+                should_close = False
+                thread = threading.Thread(
+                    target=self._forward_terminal_events,
+                    args=(stream_id, generation, terminal_id, subscription),
+                    name=f"tax-terminal-{stream_id}",
+                    daemon=True,
+                )
+                self._subscription_threads[stream_id] = thread
+                try:
+                    thread.start()
+                except Exception:
+                    start_failed = True
+                else:
+                    start_failed = False
+        if should_close or start_failed:
+            self._close_stream_subscription(stream_id)
+        if start_failed:
+            raise RuntimeError("terminal forwarding thread could not be started")
 
     def _forward_terminal_events(
         self, stream_id: int, generation: int, terminal_id: str, subscription: TerminalEventStream
@@ -305,9 +348,12 @@ class RemoteHost:
                     sequence += 1
                     opcode = TerminalOpcode.SNAPSHOT if event.kind == "snapshot" else TerminalOpcode.OUTPUT
                     frame = TerminalFrame(opcode, stream_id, generation, sequence, event.data)
-                    self._send(TERMINAL_CHANNEL, frame.encode())
+                    self._send_if_subscription_current(stream_id, subscription, TERMINAL_CHANNEL, frame.encode())
                 elif event.kind == "resized":
-                    self._send_control(
+                    self._send_if_subscription_current(
+                        stream_id,
+                        subscription,
+                        CONTROL_CHANNEL,
                         ControlMessage(
                             type=MessageType.HOST_STATE,
                             request_id=str(uuid.uuid4()),
@@ -319,25 +365,35 @@ class RemoteHost:
                                 "columns": event.columns,
                                 "rows": event.rows,
                             },
-                        )
+                        ).encode(),
                     )
                 elif event.kind in {"error", "write_unavailable"}:
-                    self._send_error(
-                        str(uuid.uuid4()),
-                        event.kind,
-                        event.message or "terminal stream failed",
-                        terminal_id=terminal_id,
+                    self._send_if_subscription_current(
+                        stream_id,
+                        subscription,
+                        CONTROL_CHANNEL,
+                        ControlMessage(
+                            type=MessageType.PROTOCOL_ERROR,
+                            request_id=str(uuid.uuid4()),
+                            payload={
+                                "ok": False,
+                                "code": event.kind,
+                                "message": event.message or "terminal stream failed",
+                                "terminal_id": terminal_id,
+                            },
+                        ).encode(),
                     )
                 elif event.kind == "closed":
                     return
         except Exception as error:
             log_event(logger, "terminal_forward_failed", level=logging.WARNING, terminal_id=terminal_id, error=str(error))
         finally:
-            if self._subscriptions.get(stream_id) is subscription:
-                self._subscriptions.pop(stream_id, None)
-                self._subscription_threads.pop(stream_id, None)
-                self._stream_terminal_ids.pop(stream_id, None)
-                self._stream_generations.pop(stream_id, None)
+            with self._send_lock:
+                if self._subscriptions.get(stream_id) is subscription:
+                    self._subscriptions.pop(stream_id, None)
+                    self._subscription_threads.pop(stream_id, None)
+                    self._stream_terminal_ids.pop(stream_id, None)
+                    self._stream_generations.pop(stream_id, None)
 
     def _handle_terminal_frame(self, payload: bytes) -> None:
         try:
@@ -359,21 +415,46 @@ class RemoteHost:
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
             self._send_error(str(uuid.uuid4()), "invalid_terminal_frame", str(error))
 
-    def _close_terminal_subscription(self, terminal_id: str) -> None:
-        for stream_id, subscription in list(self._subscriptions.items()):
-            thread = self._subscription_threads.get(stream_id)
-            if self._stream_terminal_ids.get(stream_id) != terminal_id:
-                continue
-            self._subscriptions.pop(stream_id, None)
-            self._subscription_threads.pop(stream_id, None)
+    def _close_stream_subscription(self, stream_id: int) -> None:
+        # Serialize removal with terminal event sends so an old generation
+        # cannot pass its identity check and be written after replacement.
+        with self._send_lock:
+            subscription = self._subscriptions.pop(stream_id, None)
+            thread = self._subscription_threads.pop(stream_id, None)
             self._stream_terminal_ids.pop(stream_id, None)
             self._stream_generations.pop(stream_id, None)
-            subscription.close()
-            if thread and thread is not threading.current_thread():
-                thread.join(timeout=1)
+        close_error = None
+        if subscription is not None:
+            try:
+                subscription.close()
+            except Exception as error:
+                close_error = error
+        if thread and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=1)
+        if close_error is not None:
+            raise close_error
+
+    def _close_terminal_subscription(self, terminal_id: str) -> None:
+        with self._send_lock:
+            stream_ids = [
+                stream_id
+                for stream_id, current_terminal_id in self._stream_terminal_ids.items()
+                if current_terminal_id == terminal_id
+            ]
+        for stream_id in stream_ids:
+            self._close_stream_subscription(stream_id)
 
     def _send_control(self, message: ControlMessage) -> None:
         self._send(CONTROL_CHANNEL, message.encode())
+
+    def _send_if_subscription_current(
+        self, stream_id: int, subscription: TerminalEventStream, channel: int, payload: bytes
+    ) -> bool:
+        with self._send_lock:
+            if self._subscriptions.get(stream_id) is not subscription:
+                return False
+            self._send_locked(channel, payload)
+            return True
 
     def _send_error(self, request_id: str, code: str, message: str, **payload: Any) -> None:
         self._send_control(
@@ -386,9 +467,12 @@ class RemoteHost:
 
     def _send(self, channel: int, payload: bytes) -> None:
         with self._send_lock:
-            self.connection.send(channel, payload)
-            self._sent_frames += 1
-            self._sent_bytes += len(payload)
+            self._send_locked(channel, payload)
+
+    def _send_locked(self, channel: int, payload: bytes) -> None:
+        self.connection.send(channel, payload)
+        self._sent_frames += 1
+        self._sent_bytes += len(payload)
 
 
 def run_remote_host(

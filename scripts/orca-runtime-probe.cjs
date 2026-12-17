@@ -5,14 +5,13 @@
  * Read-only compatibility probe for Orca's private Runtime protocol.
  *
  * This intentionally lives outside the tax protocol implementation. It loads the
- * version-matched wire helpers shipped inside Orca.app so private protocol changes
- * are isolated to the future OrcaRuntimeAdapter.
+ * same standalone transport bundle as the production terminal bridge, so private
+ * protocol changes are isolated to the future OrcaRuntimeAdapter.
  */
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const DEFAULT_APP = '/Applications/Orca.app';
 const DEFAULT_DURATION_MS = 5_000;
 const CONTROL_STREAM_ID = 0;
 const PROBE_STREAM_ID = 1;
@@ -55,44 +54,31 @@ function usage() {
   scripts/orca-runtime-probe.cjs stream --terminal <handle> --pairing-code-file <0600-file>
 
 Environment:
-  ORCA_APP_PATH          Orca application path (default: /Applications/Orca.app)
-  ORCA_USER_DATA_PATH    Runtime metadata directory (default: ~/Library/Application Support/Orca)
+  ORCA_CLI_COMMAND       Executable for credential-free inventory (default: orca)
   TAX_ORCA_PAIRING_CODE  Pairing credential; prefer a protected file for persistent use
 `;
 }
 
-function resolveOrcaModules() {
-  const appPath = process.env.ORCA_APP_PATH || DEFAULT_APP;
-  const root = path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'out');
-  const requireFrom = (legacy, current) => {
-    for (const relative of [current, legacy]) {
-      const modulePath = path.join(root, relative);
-      if (fs.existsSync(modulePath)) return require(modulePath);
-    }
-    fail(`Orca ${current} (or ${legacy}) is unavailable in ${appPath}; runtime is incompatible`);
-  };
-  const modernTransport = fs.existsSync(path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js'));
-  const currentClient = fs.existsSync(path.join(root, 'shared/remote-runtime/remote-runtime-client.js'));
-  return {
-    pairing: requireFrom('shared/pairing.js', 'shared/remote-runtime/pairing/pairing.js'),
-    remoteClient: modernTransport
-      ? require(path.join(root, 'shared/remote-runtime/requests/remote-runtime-subscription-transport.js'))
-      : requireFrom('shared/remote-runtime-client.js', 'shared/remote-runtime/remote-runtime-client.js'),
-    unaryClient: modernTransport
-      ? require(path.join(root, 'shared/remote-runtime/requests/remote-runtime-request-socket.js'))
-      : null,
-    streamProtocol: requireFrom('shared/terminal-stream-protocol.js', 'shared/terminal/stream/terminal-stream-protocol.js'),
-    modernTransport,
-    currentClient,
-  };
+function loadTransport() {
+  // Same standalone bundle the working bridge uses; no installed Orca app,
+  // external node_modules, or NODE_PATH is involved.
+  const transportPath = path.join(__dirname, '..', 'src', 'tax', 'resources', 'orca-transport.cjs');
+  try {
+    return require(transportPath);
+  } catch (error) {
+    fail(`bundled Orca transport is unavailable at ${transportPath}: ${error.message}`);
+  }
 }
 
-function connectionFor(modules, pairing) {
-  return modules.modernTransport
-    ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { kind: 'token', deviceToken: pairing.deviceToken }, ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}) }
-    : modules.currentClient
-      ? { endpoint: pairing.endpoint, hostPublicKeyB64: pairing.publicKeyB64, credential: { deviceToken: pairing.deviceToken } }
-      : pairing;
+function connectionFor(pairing) {
+  // Pins the endpoint and host public key of the verified pairing offer; the
+  // device token (and paired device id when present) identifies the device.
+  return {
+    endpoint: pairing.endpoint,
+    hostPublicKeyB64: pairing.publicKeyB64,
+    credential: { kind: 'token', deviceToken: pairing.deviceToken },
+    ...(pairing.pairedDeviceId ? { pairedDeviceId: pairing.pairedDeviceId } : {}),
+  };
 }
 
 function pairingCode(args) {
@@ -106,10 +92,8 @@ function pairingCode(args) {
   return (process.env.TAX_ORCA_PAIRING_CODE || '').trim();
 }
 
-async function remoteCall(modules, pairing, method, params = {}) {
-  const response = modules.modernTransport
-    ? await modules.unaryClient.sendRemoteRuntimeRequestOnSocket(pairing, method, params, 15_000)
-    : await modules.remoteClient.sendRemoteRuntimeRequest(pairing, method, params, 15_000);
+async function remoteCall(transport, connection, method, params = {}) {
+  const response = await transport.sendRemoteRuntimeRequestOnSocket(connection, method, params, 15_000);
   if (!response || response.ok !== true) {
     const detail = response?.error?.message || `${method} failed`;
     throw new Error(detail);
@@ -117,15 +101,16 @@ async function remoteCall(modules, pairing, method, params = {}) {
   return response.result;
 }
 
-async function inventory(args, modules) {
+async function inventory(args, transport) {
   const code = pairingCode(args);
   if (code) {
-    const pairing = modules.pairing.parsePairingCode(code);
+    const pairing = transport.parsePairingCode(code);
     if (!pairing) fail('invalid Orca pairing code', 2);
+    const connection = connectionFor(pairing);
     const [status, worktrees, terminals] = await Promise.all([
-      remoteCall(modules, connectionFor(modules, pairing), 'status.get'),
-      remoteCall(modules, connectionFor(modules, pairing), 'worktree.ps'),
-      remoteCall(modules, connectionFor(modules, pairing), 'terminal.list', { includeVisualLayouts: false }),
+      remoteCall(transport, connection, 'status.get'),
+      remoteCall(transport, connection, 'worktree.ps'),
+      remoteCall(transport, connection, 'terminal.list', { includeVisualLayouts: false }),
     ]);
     process.stdout.write(`${JSON.stringify({ status, worktrees, terminals }, null, 2)}\n`);
     return;
@@ -148,35 +133,47 @@ async function inventory(args, modules) {
   }, null, 2)}\n`);
 }
 
-async function stream(args, modules) {
+async function stream(args, transport) {
   if (!args.terminal) fail('stream requires --terminal <handle>', 2);
   const code = pairingCode(args);
   if (!code) fail('stream requires TAX_ORCA_PAIRING_CODE or --pairing-code-file', 2);
-  const pairing = modules.pairing.parsePairingCode(code);
+  const pairing = transport.parsePairingCode(code);
   if (!pairing) fail('invalid Orca pairing code', 2);
 
-  const protocol = modules.streamProtocol;
+  const protocol = transport;
   const opcodes = protocol.TerminalStreamOpcode;
-  let subscription;
+  let subscription = null;
+  let queuedFrames = [];
   let snapshotChunks = [];
   let snapshotInfo = null;
   let ended = false;
 
-  const send = (streamId, opcode, payload = new Uint8Array()) => subscription?.sendBinary(
-    protocol.encodeTerminalStreamFrame({ opcode, streamId, seq: 0, payload }),
-  );
+  const send = (streamId, opcode, payload = new Uint8Array()) => {
+    if (ended) return false;
+    const bytes = protocol.encodeTerminalStreamFrame({ opcode, streamId, seq: 0, payload });
+    // Callbacks (including `ready`) arrive via socket events, so frames built
+    // before the dial promise resolves must be queued, never dropped.
+    if (!subscription) {
+      queuedFrames.push(bytes);
+      return true;
+    }
+    return subscription.sendBinary(bytes);
+  };
 
   const close = () => {
     if (ended) return;
     ended = true;
-    send(PROBE_STREAM_ID, opcodes.Unsubscribe);
+    queuedFrames = [];
+    if (subscription) {
+      subscription.sendBinary(
+        protocol.encodeTerminalStreamFrame({ opcode: opcodes.Unsubscribe, streamId: PROBE_STREAM_ID, seq: 0, payload: new Uint8Array() }),
+      );
+    }
     subscription?.close();
   };
 
-  subscription = await (modules.modernTransport
-    ? modules.remoteClient.subscribeRemoteRuntimeTransport
-    : modules.remoteClient.subscribeRemoteRuntimeRequest)(
-    connectionFor(modules, pairing),
+  subscription = await protocol.subscribeRemoteRuntimeTransport(
+    connectionFor(pairing),
     'terminal.multiplex',
     {},
     15_000,
@@ -210,14 +207,26 @@ async function stream(args, modules) {
         } else if (frame.opcode === opcodes.SnapshotChunk) {
           snapshotChunks.push(Buffer.from(frame.payload));
         } else if (frame.opcode === opcodes.SnapshotEnd) {
-          process.stderr.write(`[tax-orca-probe] snapshot ${snapshotInfo?.cols || 80}x${snapshotInfo?.rows || 24}\n`);
-          process.stdout.write(Buffer.concat(snapshotChunks));
+          const data = Buffer.concat(snapshotChunks);
           snapshotChunks = [];
+          process.stderr.write(`[tax-orca-probe] snapshot ${snapshotInfo?.cols || 80}x${snapshotInfo?.rows || 24}\n`);
+          process.stdout.write(data);
         } else if (frame.opcode === opcodes.Output || frame.opcode === opcodes.OutputSpan) {
-          const output = frame.opcode === opcodes.OutputSpan
-            ? protocol.decodeTerminalStreamJson(frame.payload)?.data || ''
-            : protocol.decodeTerminalStreamText(frame.payload);
-          process.stdout.write(output);
+          let data = null;
+          if (frame.opcode === opcodes.Output) {
+            // Forward raw payload bytes so ANSI, control characters, and
+            // non-UTF-8 bytes survive the diagnostic dump unchanged.
+            data = Buffer.from(frame.payload);
+          } else {
+            const span = protocol.decodeTerminalStreamJson(frame.payload);
+            if (span && typeof span.data === 'string' && typeof span.rawLength === 'number' && Number.isSafeInteger(span.rawLength) && span.rawLength >= 0 && span.transformed === true) {
+              data = Buffer.from(span.data, 'utf8');
+            } else {
+              send(PROBE_STREAM_ID, opcodes.SnapshotRequest, protocol.encodeTerminalStreamJson({}));
+            }
+          }
+          if (data && data.length > 0) process.stdout.write(data);
+          // The probe declares ackOutput, so credit every output payload.
           send(PROBE_STREAM_ID, opcodes.Ack, protocol.encodeTerminalStreamJson({ bytes: frame.payload.byteLength }));
         } else if (frame.opcode === opcodes.Error) {
           process.stderr.write(`[tax-orca-probe] ${protocol.decodeTerminalStreamText(frame.payload)}\n`);
@@ -230,6 +239,13 @@ async function stream(args, modules) {
       onClose: close,
     },
   );
+  if (ended) {
+    subscription.close();
+    return;
+  }
+  const pending = queuedFrames;
+  queuedFrames = [];
+  for (const bytes of pending) subscription.sendBinary(bytes);
 
   await new Promise((resolve) => setTimeout(resolve, args.durationMs));
   close();
@@ -242,9 +258,9 @@ async function main() {
     return;
   }
   if (!['inventory', 'stream'].includes(args.command)) fail(`unknown command: ${args.command}`, 2);
-  const modules = resolveOrcaModules();
-  if (args.command === 'inventory') await inventory(args, modules);
-  else await stream(args, modules);
+  const transport = loadTransport();
+  if (args.command === 'inventory') await inventory(args, transport);
+  else await stream(args, transport);
 }
 
 main().catch((error) => fail(error instanceof Error ? error.message : String(error)));
