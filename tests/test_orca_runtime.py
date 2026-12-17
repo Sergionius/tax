@@ -31,7 +31,7 @@ PAIRING_CODE = "orca://pair?code=" + base64.urlsafe_b64encode(
     ).encode("utf-8")
 ).decode("ascii").rstrip("=")
 
-SNAPSHOT_BYTES = "\x1b[31mERROR\x1b[0m \x1b[32mготово\x1b[0m \x07".encode("utf-8")
+SNAPSHOT_BYTES = "\x1b[31mERROR\x1b[0m \x1b[32m\u0433\u043e\u0442\u043e\u0432\u043e\x1b[0m \x07".encode("utf-8")
 
 
 def b64(data: bytes) -> str:
@@ -572,18 +572,18 @@ def test_bridge_stub_subscription_and_colored_snapshot(tmp_path):
 
 
 def test_bridge_stub_sequential_output_and_ack_credits(tmp_path):
-    span_payload = {"data": "\x1b[32mок\x1b[0m", "rawLength": 9, "transformed": True}
+    span_payload = {"data": "\x1b[32m\u043e\u043a\x1b[0m", "rawLength": 9, "transformed": True}
     scenario = {
         **SUBSCRIBE_SNAPSHOT_SCENARIO,
         "binary": [
-            {"afterMs": 30, "opcode": "Output", "text": "одн"},
+            {"afterMs": 30, "opcode": "Output", "text": "\u043e\u0434\u043d"},
             {"afterMs": 35, "opcode": "OutputSpan", "json": span_payload},
-            {"afterMs": 40, "opcode": "Output", "text": "готово"},
+            {"afterMs": 40, "opcode": "Output", "text": "\u0433\u043e\u0442\u043e\u0432\u043e"},
         ],
     }
     span_bytes = json.dumps(span_payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    expected_outputs = ["одн".encode("utf-8"), span_payload["data"].encode("utf-8"), "готово".encode("utf-8")]
-    expected_acks = [len("одн".encode()), len(span_bytes), len("готово".encode())]
+    expected_outputs = ["\u043e\u0434\u043d".encode("utf-8"), span_payload["data"].encode("utf-8"), "\u0433\u043e\u0442\u043e\u0432\u043e".encode("utf-8")]
+    expected_acks = [len("\u043e\u0434\u043d".encode()), len(span_bytes), len("\u0433\u043e\u0442\u043e\u0432\u043e".encode())]
 
     with BridgeSession(tmp_path, scenario) as session:
         (snapshot,) = session.events(1)
@@ -602,7 +602,7 @@ def test_bridge_stub_sequential_output_and_ack_credits(tmp_path):
 
 def test_bridge_stub_input_roundtrip_and_utf8_guard(tmp_path):
     scenario = {**SUBSCRIBE_SNAPSHOT_SCENARIO, "echoInput": True}
-    inputs = ["ls\r", "привет", "\ufeffls\r", "\ufeff", "\x1b[A", "\x1b", "\t", "\x7f", "\x03"]
+    inputs = ["ls\r", "\u043f\u0440\u0438\u0432\u0435\u0442", "\ufeffls\r", "\ufeff", "\x1b[A", "\x1b", "\t", "\x7f", "\x03"]
 
     with BridgeSession(tmp_path, scenario) as session:
         (snapshot,) = session.events(1)
@@ -665,9 +665,9 @@ def test_bridge_stub_write_unavailable_keeps_stream_open(tmp_path):
 
     with BridgeSession(tmp_path, scenario) as session:
         (snapshot,) = session.events(1)
-        session.send({"type": "input", "data_b64": b64("первая".encode("utf-8"))})
+        session.send({"type": "input", "data_b64": b64("\u043f\u0435\u0440\u0432\u0430\u044f".encode("utf-8"))})
         (refusal,) = session.events(1)
-        session.send({"type": "input", "data_b64": b64("вторая".encode("utf-8"))})
+        session.send({"type": "input", "data_b64": b64("\u0432\u0442\u043e\u0440\u0430\u044f".encode("utf-8"))})
         # Give the second input time to reach the stub, then confirm the
         # stream is still alive and processed it.
         time.sleep(0.2)
@@ -676,8 +676,8 @@ def test_bridge_stub_write_unavailable_keeps_stream_open(tmp_path):
     assert refusal == {"type": "write_unavailable", "message": "Orca rejected terminal input"}
     input_frames = [frame for frame in session.frames() if frame.get("opcode") == "Input"]
     assert [base64.b64decode(frame["bytesB64"]) for frame in input_frames] == [
-        "первая".encode("utf-8"),
-        "вторая".encode("utf-8"),
+        "\u043f\u0435\u0440\u0432\u0430\u044f".encode("utf-8"),
+        "\u0432\u0442\u043e\u0440\u0430\u044f".encode("utf-8"),
     ]
 
 

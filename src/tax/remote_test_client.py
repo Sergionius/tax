@@ -260,7 +260,7 @@ def run_remote_smoke(
             marker = f"TAX_REMOTE_{suffix}".encode("ascii")
             command = (
                 f"printf '\\033[31mTAX_'; printf 'REMOTE_'; "
-                f"printf '%s Привет\\033[0m\\n' '{suffix}'\r"
+                f"printf '%s \u041f\u0440\u0438\u0432\u0435\u0442\\033[0m\\n' '{suffix}'\r"
             ).encode("utf-8")
             if marker in command:
                 raise RuntimeError("smoke marker unexpectedly appears in the submitted command")
@@ -268,7 +268,7 @@ def run_remote_smoke(
             client.wait_for_output_all(
                 stream_id,
                 generation,
-                (marker, b"\x1b[31m", b"\x1b[0m", "Привет".encode("utf-8")),
+                (marker, b"\x1b[31m", b"\x1b[0m", "\u041f\u0440\u0438\u0432\u0435\u0442".encode("utf-8")),
             )
 
             columns, rows = 100, 40

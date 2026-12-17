@@ -120,6 +120,16 @@ LINE_EXCEPTIONS: dict[str, frozenset[str]] = {
             'sources/feature/deeply/nested/module/Implementation/File.swift")',
         }
     ),
+    # Mandatory third-party license attribution (ws package, MIT) shipped in
+    # the bundled Orca transport; the address is upstream authorship data.
+    "src/tax/resources/orca-transport-LICENSES.txt": frozenset(
+        {
+            "Copyright (c) 2011 Einar Otto Stangvik <"
+            + "einaros"
+            + chr(64)
+            + "gmail.com>",
+        }
+    ),
 }
 
 
