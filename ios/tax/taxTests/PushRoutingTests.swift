@@ -1,4 +1,5 @@
 import XCTest
+import TaxDomain
 @testable import tax
 
 @MainActor
@@ -33,13 +34,4 @@ final class PushRoutingTests: XCTestCase {
         XCTAssertNil(pending.consume())
     }
 
-    func testAppStateReplacesRouteForHostDestination() {
-        let state = AppState()
-        let destination = RemoteDeepLink(hostID: "mac", workspaceID: nil, terminalID: nil)
-        state.open(destination)
-        XCTAssertEqual(state.pendingDestination, destination)
-        XCTAssertTrue(state.navigationPath.isEmpty)
-        state.finishRouting()
-        XCTAssertNil(state.pendingDestination)
-    }
 }

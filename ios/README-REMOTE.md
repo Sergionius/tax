@@ -1,10 +1,17 @@
 # Remote Orca workspace client
 
-The app root is now the live Orca workspace inventory. Configure the backend URL, API key, host ID, device ID, and the value printed by `tax e2ee-key generate` in Settings. API and E2EE keys are stored in iOS Keychain; routing IDs remain in preferences.
+The app root is the live Orca workspace inventory. Configure the backend URL, API key, host ID, device ID, and the value printed by `tax e2ee-key generate` in Settings. API and E2EE keys are stored in iOS Keychain; routing IDs remain in preferences.
 
-`RemoteClient` implements the v1 HKDF/ChaCha20-Poly1305 relay session. `RemoteWorkspaceStore` owns visible connection state, workspace/terminal inventory, operation acknowledgements, stream generations, reconnect, and fresh subscriptions. Input with an ambiguous acknowledgement is reported and never automatically replayed.
+The app composition root creates one `RemoteSession` shared by typed Infrastructure repositories. TaxPresentation models own screen state; the session owns connection state, request correlation, reconnect, and terminal subscriptions. `RemoteClient` implements the v1 HKDF/ChaCha20-Poly1305 relay session. Input with an ambiguous acknowledgement is reported and never automatically replayed.
 
-Terminal rendering is isolated behind an independent tax-owned renderer contract. SwiftTerm 1.20.0 is the only bundled terminal renderer. The contract covers renderer readiness with a viewport, viewport changes, binary input, snapshot reset/application completion, incremental bytes, and focus. A future libghostty adapter must implement only this contract; it must not change `RemoteWorkspaceStore`, the remote protocol, or the Mac host.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`CONCURRENCY.md`](CONCURRENCY.md) for module and concurrency boundaries. Run the package suite as well as app tests; `-only-testing:taxTests` deliberately selects only the app unit-test target:
+
+```bash
+(cd TaxKit && xcodebuild test -scheme TaxKit-Package \
+  -destination 'platform=iOS Simulator,name=iPhone 17')
+```
+
+Terminal rendering is isolated behind an independent tax-owned renderer contract. SwiftTerm 1.20.0 is the only bundled terminal renderer. The contract covers renderer readiness with a viewport, viewport changes, binary input, snapshot reset/application completion, incremental bytes, and focus. A future libghostty adapter must implement only this contract; it must not change `RemoteSession`, the remote protocol, or the Mac host.
 
 `TerminalView` forwards ordinary keyboard and paste input and provides Escape, Tab, Ctrl, Ctrl-C, arrows, and Enter controls. Renderer cell metrics produce terminal resize operations.
 

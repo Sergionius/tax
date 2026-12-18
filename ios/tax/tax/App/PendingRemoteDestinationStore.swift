@@ -1,4 +1,5 @@
 import Foundation
+import TaxDomain
 
 struct PendingRemoteDestinationStore {
     private let key = "tax.pendingRemoteDestination"
