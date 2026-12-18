@@ -20,36 +20,30 @@ The simulator works for builds and unit/mock UI tests, but not for real APNs.
 
 ## Automated checks
 
-```bash
-xcodebuild build \
-  -project tax/tax.xcodeproj \
-  -scheme tax \
-  -destination 'generic/platform=iOS Simulator' \
-  CODE_SIGNING_ALLOWED=NO
-
-xcodebuild test \
-  -project tax/tax.xcodeproj \
-  -scheme tax \
-  -destination 'platform=iOS Simulator,name=iPhone 17' \
-  -only-testing:taxTests
-
-xcodebuild test \
-  -project tax/tax.xcodeproj \
-  -scheme tax \
-  -destination 'platform=iOS Simulator,name=iPhone 17' \
-  -only-testing:taxUITests
-```
-
-UI tests launch the app against a mock backend through launch arguments and never touch the network, your Keychain, or secrets.
-
-From the repository root:
+From the repository root, run:
 
 ```bash
-./scripts/preflight.sh                 # build + unit tests
+python3 scripts/check-ios-architecture.py
+./scripts/preflight.sh                 # build + app unit + all four TaxKit package test targets
 IOS_UI_TESTS=1 ./scripts/preflight.sh  # also UI smoke tests
 ```
 
-Preflight never uploads anything to TestFlight/App Store.
+Preflight uses `IOS_DESTINATION` when set; otherwise it selects the existing default iPhone 17 simulator destination. Set it to an available simulator if needed, for example `IOS_DESTINATION='platform=iOS Simulator,name=iPhone 18 Pro'`. The package suite uses Xcode's `TaxKit-Package` scheme from `ios/TaxKit`, separate from `taxTests` and `taxUITests` (those app-target filters do not include package tests).
+
+For direct execution:
+
+```bash
+xcodebuild build -project ios/tax/tax.xcodeproj -scheme tax \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+xcodebuild test -project ios/tax/tax.xcodeproj -scheme tax \
+  -destination 'platform=iOS Simulator,name=iPhone 17' -only-testing:taxTests
+xcodebuild test -project ios/tax/tax.xcodeproj -scheme tax \
+  -destination 'platform=iOS Simulator,name=iPhone 17' -only-testing:taxUITests
+(cd ios/TaxKit && xcodebuild test -scheme TaxKit-Package \
+  -destination 'platform=iOS Simulator,name=iPhone 17')
+```
+
+UI tests use mock app configuration by default. Only the explicit Debug live-relay test uses the real WebSocket transport, with in-memory settings and APNs disabled. It skips unless `TAX_UI_SERVER`, `TAX_UI_API_KEY` and `TAX_UI_E2EE_KEY` are provided through the test environment. Use a dedicated test host. Never put API/E2EE keys or private xcconfig values in commands, logs, or source control. Preflight and CI perform checks only; they never upload to TestFlight/App Store.
 
 ## Versions and builds
 
@@ -65,7 +59,9 @@ Follow [`APNS_SMOKE_CHECKLIST.md`](APNS_SMOKE_CHECKLIST.md). Debug builds use th
 
 ## Structure
 
-- `tax/tax/` — the app, stores, services, and push routing.
-- `tax/taxTests/` — unit tests and JSON fixtures matching the current backend schema.
-- `tax/taxUITests/` — mock UI smoke tests.
-- `.github/workflows/ios.yml` — simulator build, unit, and UI jobs.
+- `tax/tax/` — app entry, composition root, resources, and platform integration.
+- `TaxKit/Sources/` — TaxDomain, TaxInfrastructure, TaxTerminal, and TaxPresentation.
+- `TaxKit/Tests/` — independent tests for each package module.
+- `tax/taxTests/` and `tax/taxUITests/` — app unit and mock UI tests.
+- [`ARCHITECTURE.md`](ARCHITECTURE.md), [`CONCURRENCY.md`](CONCURRENCY.md), and [`AGENTS.md`](AGENTS.md) — module and concurrency rules.
+- `.github/workflows/ios.yml` — simulator build, app/package unit, UI, and architecture checks.

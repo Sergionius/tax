@@ -111,15 +111,6 @@ CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 # Used for documented generic examples and mandatory third-party material
 # only; never for whole source directories.
 LINE_EXCEPTIONS: dict[str, frozenset[str]] = {
-    # Synthetic demo path rendered by the screenshot fixture, not a real
-    # machine path (see the ScreenshotFixtures/docs references).
-    "ios/tax/tax/Views/WorkspaceTheme.swift": frozenset(
-        {
-            '                Text("/'
-            'Users/dev/work/very-long-project-directory/'
-            'sources/feature/deeply/nested/module/Implementation/File.swift")',
-        }
-    ),
     # Mandatory third-party license attribution (ws package, MIT) shipped in
     # the bundled Orca transport; the address is upstream authorship data.
     "src/tax/resources/orca-transport-LICENSES.txt": frozenset(

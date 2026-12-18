@@ -1,12 +1,23 @@
 import UIKit
 import UserNotifications
+import TaxDomain
+import TaxPresentation
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
-    var registrationService: (any DeviceRegistering)?
+    var onDeviceToken: (@MainActor (String) async -> Void)?
+    private var pendingDeviceToken: String?
+
+    func installDeviceTokenHandler(_ handler: @escaping @MainActor (String) async -> Void) {
+        onDeviceToken = handler
+        if let pendingDeviceToken {
+            self.pendingDeviceToken = nil
+            Swift.Task { await handler(pendingDeviceToken) }
+        }
+    }
 
     private let router = PushRouter()
-    private let pendingDestinations = PendingRemoteDestinationStore()
+    private let pendingDestinations = AppEnvironment.makePendingDestinationStore()
 
     func application(
         _ application: UIApplication,
@@ -22,10 +33,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         let token = deviceToken.map { String(format: "%02.2hhx", $0) }.joined()
-        NotificationCenter.default.post(name: .taxDeviceTokenUpdated, object: token)
-        let settings = SettingsStore()
-        guard let service = registrationService ?? settings.configuredService else { return }
-        Swift.Task { try? await service.registerDevice(token: token, pushMode: settings.pushMode) }
+        if let onDeviceToken {
+            Swift.Task { await onDeviceToken(token) }
+        } else {
+            pendingDeviceToken = token
+        }
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {

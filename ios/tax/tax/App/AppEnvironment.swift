@@ -1,4 +1,9 @@
 import Foundation
+import TaxDomain
+import TaxPresentation
+import TaxInfrastructure
+import UIKit
+import UserNotifications
 
 @MainActor
 enum AppEnvironment {
@@ -20,8 +25,33 @@ enum AppEnvironment {
         #endif
     }
 
-    static func makeSettingsStore() -> SettingsStore {
-        guard isUITesting else { return SettingsStore() }
+    static var usesMockTransport: Bool {
+        #if DEBUG
+        if isUITesting, !isScreenshotMode, arguments.contains("--live-relay") { return false }
+        #endif
+        return isUITesting
+    }
+
+    static func makeSettingsModel() -> SettingsModel {
+        guard isUITesting else {
+            return SettingsModel(
+                preferences: UserDefaultsPreferences(),
+                keychain: SystemKeychainStore(),
+                serviceFactory: { url, key in DeviceRegistrationService(baseURL: url, apiKey: key) }
+            )
+        }
+        if !usesMockTransport {
+            let env = ProcessInfo.processInfo.environment
+            return SettingsModel(
+                preferences: MemoryPreferencesStore(values: [
+                    "tax.serverURL": env["TAX_UI_SERVER"] ?? "",
+                    "tax.hostID": env["TAX_UI_HOST_ID"] ?? "mac-main",
+                    "tax.remoteDeviceID": env["TAX_UI_DEVICE_ID"] ?? "iphone-main"
+                ]),
+                keychain: MemoryKeychainStore(apiKey: env["TAX_UI_API_KEY"], e2eeKey: env["TAX_UI_E2EE_KEY"]),
+                serviceFactory: { _, _ in MockDeviceRegistrationService() }
+            )
+        }
         let preconfigured = arguments.contains("--mock-configured") || isScreenshotMode
         let preferences = MemoryPreferencesStore(values: [
             // Neutral mock URL only: real owner values are passed explicitly
@@ -30,7 +60,7 @@ enum AppEnvironment {
             "tax.hostID": argument(after: "--mock-host-id") ?? (isScreenshotMode ? "studio-mac" : "mac-main"),
             "tax.remoteDeviceID": argument(after: "--mock-device-id") ?? (isScreenshotMode ? "demo-iphone" : "iphone-main")
         ])
-        return SettingsStore(
+        return SettingsModel(
             preferences: preferences,
             keychain: MemoryKeychainStore(
                 apiKey: preconfigured ? (argument(after: "--mock-api-key") ?? "demo-api-key") : nil,
@@ -40,8 +70,43 @@ enum AppEnvironment {
         )
     }
 
-    static func makeRemoteWorkspaceStore() -> RemoteWorkspaceStore {
-        RemoteWorkspaceStore(screenshotMode: isScreenshotMode)
+    static func requestPushAuthorizationAndRegister() async throws -> Bool {
+        let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound])
+        if granted { UIApplication.shared.registerForRemoteNotifications() }
+        return granted
+    }
+
+    static func makePendingDestinationStore() -> PendingRemoteDestinationStore {
+        if isUITesting {
+            return PendingRemoteDestinationStore(defaults: UserDefaults(suiteName: "tax.ui-testing.pending")!)
+        }
+        return PendingRemoteDestinationStore()
+    }
+
+    static func makeContainer() -> AppContainer {
+        let settings = makeSettingsModel()
+        if usesMockTransport {
+            #if DEBUG
+            let repositories = isScreenshotMode ? ScreenshotFixtures.makeRepositories() : MockRemoteRepositories()
+            return AppContainer(
+                settings: settings,
+                phaseSource: repositories,
+                workspaceRepository: repositories,
+                quickCommandRepository: repositories,
+                fileRepository: repositories,
+                terminalRepository: repositories,
+                requestPushAuthorization: { isUITesting ? false : try await requestPushAuthorizationAndRegister() },
+                isScreenshotMode: isScreenshotMode
+            )
+            #else
+            return AppContainer(settings: settings)
+            #endif
+        }
+        return AppContainer(
+            settings: settings,
+            requestPushAuthorization: { isUITesting ? false : try await requestPushAuthorizationAndRegister() },
+            isScreenshotMode: isScreenshotMode
+        )
     }
 
     private static func argument(after flag: String) -> String? {

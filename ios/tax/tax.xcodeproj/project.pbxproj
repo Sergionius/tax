@@ -7,17 +7,21 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A1A2A3A4A5A6A7A8A9AAABAC /* TaxPresentation in Frameworks */ = {isa = PBXBuildFile; productRef = A1A2A3A4A5A6A7A8A9AAABAD /* TaxPresentation */; };
 		1CDB1412BBB255443DA9AC5C /* TaxUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A643606BA89A30B2F3ACBA65 /* TaxUITests.swift */; };
 		1FBE9D0B3179BECA35341093 /* tasks-nullable.json in Resources */ = {isa = PBXBuildFile; fileRef = B250159E60E8A11E3CD2CDF7 /* tasks-nullable.json */; };
-		4E661EDA30E9DC01A1BE3BA0 /* DeviceRegistrationServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 259D9EFBEA33B0C737B6162F /* DeviceRegistrationServiceTests.swift */; };
+		2A1B3C4D5E6F7A8B9C0D1E2F /* TaxInfrastructure in Frameworks */ = {isa = PBXBuildFile; productRef = 3B2C4D5E6F7A8B9C0D1E2F3A /* TaxInfrastructure */; };
+		2A1B3C4D5E6F7A8B9C0D1E300 /* TaxInfrastructure in Frameworks */ = {isa = PBXBuildFile; productRef = 3B2C4D5E6F7A8B9C0D1E2F3B /* TaxInfrastructure */; };
 		5172F2F8F61B7C1FF937D5FD /* PushRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5763126DBA4E97A9D9A5F9A7 /* PushRoutingTests.swift */; };
+		D12A4B6D8E0F1234567890AB /* AppLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12A4B6D8E0F1234567890AC /* AppLifecycleTests.swift */; };
+		C12A4B6D8E0F1234567890AB /* AppContainerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C12A4B6D8E0F1234567890AC /* AppContainerTests.swift */; };
 		5B25733F69F3A0E5553C48DA /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 899615913B28E2734271C4C7 /* Foundation.framework */; };
 		7E87271674070F4299BEF256 /* task-full.json in Resources */ = {isa = PBXBuildFile; fileRef = 9509B60C8FDDCBE680FBC46F /* task-full.json */; };
-		8AF062126FE4122D368D6E68 /* ModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D4265344A42B4E767C45525 /* ModelTests.swift */; };
-		B2C3D4E5F678901234567890 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = A1B2C3D4E5F6789012345678 /* SwiftTerm */; };
 		E2AF707F4A52B600C23FB205 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 899615913B28E2734271C4C7 /* Foundation.framework */; };
 		E45D53B69E036C7B82E21566 /* TestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6A82E4D6F25FAE36CC710FC /* TestSupport.swift */; };
-		FCDF3CD854FC39A87147C2AA /* SettingsStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5669ED4A77C43BE367CB1FD9 /* SettingsStoreTests.swift */; };
+		7A3F8B2C9D4E5F60A1B2C3D4 /* RemoteProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B4C9D3E0A5F6E7D8C9B0A1F /* RemoteProtocolTests.swift */; };
+		7C1D2E3F4A5B6C7D8E9F0A1B /* TaxDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 8D2E3F4A5B6C7D8E9F0A1B2C /* TaxDomain */; };
+		7D2E3F4A5B6C7D8E9F0A1B2C /* TaxDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 9E3F4A5B6C7D8E9F0A1B2C3D /* TaxDomain */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -39,10 +43,8 @@
 
 /* Begin PBXFileReference section */
 		0C0FEDC800000000000000A1 /* Public.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Public.xcconfig; sourceTree = "<group>"; };
-		259D9EFBEA33B0C737B6162F /* DeviceRegistrationServiceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = DeviceRegistrationServiceTests.swift; sourceTree = "<group>"; };
-		3D4265344A42B4E767C45525 /* ModelTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ModelTests.swift; sourceTree = "<group>"; };
-		5669ED4A77C43BE367CB1FD9 /* SettingsStoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SettingsStoreTests.swift; sourceTree = "<group>"; };
 		5763126DBA4E97A9D9A5F9A7 /* PushRoutingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PushRoutingTests.swift; sourceTree = "<group>"; };
+		8B4C9D3E0A5F6E7D8C9B0A1F /* RemoteProtocolTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemoteProtocolTests.swift; sourceTree = "<group>"; };
 		899615913B28E2734271C4C7 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		9509B60C8FDDCBE680FBC46F /* task-full.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; name = "task-full.json"; path = "Fixtures/task-full.json"; sourceTree = "<group>"; };
 		A634221A30079B8A00A02DD1 /* tax.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = tax.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -51,6 +53,8 @@
 		A643606BA89A30B2F3ACBA65 /* TaxUITests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TaxUITests.swift; sourceTree = "<group>"; };
 		B250159E60E8A11E3CD2CDF7 /* tasks-nullable.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; name = "tasks-nullable.json"; path = "Fixtures/tasks-nullable.json"; sourceTree = "<group>"; };
 		B6A82E4D6F25FAE36CC710FC /* TestSupport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TestSupport.swift; sourceTree = "<group>"; };
+		D12A4B6D8E0F1234567890AC /* AppLifecycleTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AppLifecycleTests.swift; sourceTree = "<group>"; };
+		C12A4B6D8E0F1234567890AC /* AppContainerTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AppContainerTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -79,7 +83,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				B2C3D4E5F678901234567890 /* SwiftTerm in Frameworks */,
+				2A1B3C4D5E6F7A8B9C0D1E2F /* TaxInfrastructure in Frameworks */,
+				7C1D2E3F4A5B6C7D8E9F0A1B /* TaxDomain in Frameworks */,
+				A1A2A3A4A5A6A7A8A9AAABAC /* TaxPresentation in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -88,6 +94,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				5B25733F69F3A0E5553C48DA /* Foundation.framework in Frameworks */,
+				7D2E3F4A5B6C7D8E9F0A1B2C /* TaxDomain in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -95,6 +102,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				2A1B3C4D5E6F7A8B9C0D1E300 /* TaxInfrastructure in Frameworks */,
 				E2AF707F4A52B600C23FB205 /* Foundation.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -124,11 +132,11 @@
 			children = (
 				9509B60C8FDDCBE680FBC46F /* task-full.json */,
 				B250159E60E8A11E3CD2CDF7 /* tasks-nullable.json */,
-				3D4265344A42B4E767C45525 /* ModelTests.swift */,
 				5763126DBA4E97A9D9A5F9A7 /* PushRoutingTests.swift */,
-				5669ED4A77C43BE367CB1FD9 /* SettingsStoreTests.swift */,
-				259D9EFBEA33B0C737B6162F /* DeviceRegistrationServiceTests.swift */,
+				8B4C9D3E0A5F6E7D8C9B0A1F /* RemoteProtocolTests.swift */,
 				B6A82E4D6F25FAE36CC710FC /* TestSupport.swift */,
+				C12A4B6D8E0F1234567890AC /* AppContainerTests.swift */,
+				D12A4B6D8E0F1234567890AC /* AppLifecycleTests.swift */,
 			);
 			path = taxTests;
 			sourceTree = "<group>";
@@ -187,6 +195,10 @@
 			dependencies = (
 				208525E3D014F676A3F05FF9 /* PBXTargetDependency */,
 			);
+			packageProductDependencies = (
+				9E3F4A5B6C7D8E9F0A1B2C3D /* TaxDomain */,
+				3B2C4D5E6F7A8B9C0D1E2F3B /* TaxInfrastructure */,
+			);
 			name = taxTests;
 			productName = taxTests;
 			productReference = A63D7F90304152B9004C2464 /* taxTests.xctest */;
@@ -227,7 +239,9 @@
 			);
 			name = tax;
 			packageProductDependencies = (
-				A1B2C3D4E5F6789012345678 /* SwiftTerm */,
+				8D2E3F4A5B6C7D8E9F0A1B2C /* TaxDomain */,
+				3B2C4D5E6F7A8B9C0D1E2F3A /* TaxInfrastructure */,
+				A1A2A3A4A5A6A7A8A9AAABAD /* TaxPresentation */,
 			);
 			productName = tax;
 			productReference = A634221A30079B8A00A02DD1 /* tax.app */;
@@ -258,7 +272,7 @@
 			mainGroup = A634221130079B8A00A02DD1;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
-				F8B4C7D2E1A0567890123456 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
+				0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A634221B30079B8A00A02DD1 /* Products */;
@@ -311,11 +325,11 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				8AF062126FE4122D368D6E68 /* ModelTests.swift in Sources */,
 				5172F2F8F61B7C1FF937D5FD /* PushRoutingTests.swift in Sources */,
-				FCDF3CD854FC39A87147C2AA /* SettingsStoreTests.swift in Sources */,
-				4E661EDA30E9DC01A1BE3BA0 /* DeviceRegistrationServiceTests.swift in Sources */,
+				7A3F8B2C9D4E5F60A1B2C3D4 /* RemoteProtocolTests.swift in Sources */,
 				E45D53B69E036C7B82E21566 /* TestSupport.swift in Sources */,
+				C12A4B6D8E0F1234567890AB /* AppContainerTests.swift in Sources */,
+				D12A4B6D8E0F1234567890AB /* AppLifecycleTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -656,22 +670,34 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCRemoteSwiftPackageReference section */
-		F8B4C7D2E1A0567890123456 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm";
-			requirement = {
-				kind = exactVersion;
-				version = 1.20.0;
-			};
+/* Begin XCLocalSwiftPackageReference section */
+		0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../TaxKit;
 		};
-/* End XCRemoteSwiftPackageReference section */
+/* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		A1B2C3D4E5F6789012345678 /* SwiftTerm */ = {
+		A1A2A3A4A5A6A7A8A9AAABAD /* TaxPresentation */ = {isa = XCSwiftPackageProductDependency; package = 0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */; productName = TaxPresentation; };
+		3B2C4D5E6F7A8B9C0D1E2F3A /* TaxInfrastructure */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = F8B4C7D2E1A0567890123456 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
-			productName = SwiftTerm;
+			package = 0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */;
+			productName = TaxInfrastructure;
+		};
+		3B2C4D5E6F7A8B9C0D1E2F3B /* TaxInfrastructure */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */;
+			productName = TaxInfrastructure;
+		};
+		8D2E3F4A5B6C7D8E9F0A1B2C /* TaxDomain */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */;
+			productName = TaxDomain;
+		};
+		9E3F4A5B6C7D8E9F0A1B2C3D /* TaxDomain */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0B1C2D3E4F5A6B7C8D9E0F1A /* XCLocalSwiftPackageReference "TaxKit" */;
+			productName = TaxDomain;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

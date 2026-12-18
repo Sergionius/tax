@@ -35,6 +35,7 @@ echo "== Public tree check =="
 # Covers the tracked snapshot only (git ls-files); ignored local files are
 # never read, and Git history is not validated.
 python3 scripts/check-public-tree.py
+python3 scripts/check-ios-architecture.py
 
 echo "== Extension tests (Node) =="
 if command -v npm >/dev/null 2>&1; then
@@ -94,6 +95,11 @@ if command -v xcodebuild >/dev/null && [[ -f ios/tax/tax.xcodeproj/project.pbxpr
   xcodebuild -quiet test -project ios/tax/tax.xcodeproj -scheme tax \
     -destination "$IOS_DESTINATION" -only-testing:taxTests \
     -resultBundlePath "$IOS_RESULT_DIR/unit-tests.xcresult"
+
+  echo "== TaxKit package tests (all four test targets) =="
+  (cd ios/TaxKit && xcodebuild -quiet test -scheme TaxKit-Package \
+    -destination "$IOS_DESTINATION" \
+    -resultBundlePath "$IOS_RESULT_DIR/package-tests.xcresult")
 
   if [[ "${IOS_UI_TESTS:-0}" == "1" ]]; then
     echo "== iOS UI smoke tests =="

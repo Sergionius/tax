@@ -32,28 +32,47 @@ final class TaxUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Release Notes"].exists)
     }
 
+    func testWorkspaceOpensTerminalThroughRealNavigation() {
+        let app = launch("--screenshot-mode", "--screenshot-screen", "workspaces")
+        let workspace = app.staticTexts["Atlas"].firstMatch
+        XCTAssertTrue(workspace.waitForExistence(timeout: 8))
+        workspace.tap()
+        let terminal = app.staticTexts["tests"].firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 8))
+        terminal.tap()
+        XCTAssertTrue(app.navigationBars["tests"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
+    }
+
     func testScreenshotDetailScreensIncludeBackButton() {
         for screen in ["files", "settings"] {
             let app = launch("--screenshot-mode", "--screenshot-screen", screen)
             XCTAssertTrue(app.buttons["Back"].waitForExistence(timeout: 8), "Missing Back button on \(screen)")
+            app.buttons["Back"].tap()
+            XCTAssertTrue(app.staticTexts["Atlas"].waitForExistence(timeout: 8))
             app.terminate()
         }
     }
 
+    func testTerminalFixtureAppliesSnapshotAndOpensKeyboard() {
+        let app = launch("--screenshot-mode", "--screenshot-screen", "terminal")
+        XCTAssertTrue(app.navigationBars["⋮  π - tax"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["Loading terminal…"].exists)
+    }
+
     func testLiveRelayListsWorkspacesAndOpensFiles() throws {
         let environment = ProcessInfo.processInfo.environment
-        guard let apiKey = environment["TAX_UI_API_KEY"],
-              let encryptionKey = environment["TAX_UI_E2EE_KEY"] else {
-            throw XCTSkip("Live relay smoke requires TAX_UI_API_KEY and TAX_UI_E2EE_KEY")
+        let required = ["TAX_UI_SERVER", "TAX_UI_API_KEY", "TAX_UI_E2EE_KEY"]
+        guard required.allSatisfy({ environment[$0]?.isEmpty == false }) else {
+            throw XCTSkip("Live relay smoke requires an explicit test server and credentials")
         }
-        let app = launch(
-            "--mock-configured",
-            "--mock-server-url", environment["TAX_UI_SERVER"] ?? "https://tax.example.com",
-            "--mock-api-key", apiKey,
-            "--mock-host-id", environment["TAX_UI_HOST_ID"] ?? "mac-main",
-            "--mock-device-id", environment["TAX_UI_DEVICE_ID"] ?? "iphone-main",
-            "--mock-e2ee-key", encryptionKey
-        )
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-testing", "--live-relay"]
+        for key in required + ["TAX_UI_HOST_ID", "TAX_UI_DEVICE_ID"] {
+            app.launchEnvironment[key] = environment[key]
+        }
+        app.launch()
 
         let workspace = app.staticTexts["main"].firstMatch
         XCTAssertTrue(workspace.waitForExistence(timeout: 20))

@@ -250,18 +250,20 @@ def test_pinpoint_exception_covers_only_the_exact_line(tmp_path: pathlib.Path) -
     track(repo, exception_path, f"{allowed_line}\n")
     assert run_scanner(repo).returncode == 0
 
-    modified = allowed_line.replace("dev", "someone")
+    # Keep the original rule violation intact, regardless of which exception is first.
+    rule = scanner.line_rule_hits(allowed_line)[0]
+    modified = f"changed: {allowed_line}"
     track(repo, exception_path, f"{modified}\n")
     proc = run_scanner(repo)
     assert proc.returncode == 1
-    assert "private absolute path" in proc.stdout
+    assert rule in proc.stdout
 
     # The exception is path-scoped: the same line elsewhere is rejected.
     other_repo = make_repo(tmp_path / "other")
     track(other_repo, "docs/demo.md", f"{allowed_line}\n")
     proc = run_scanner(other_repo)
     assert proc.returncode == 1
-    assert "private absolute path" in proc.stdout
+    assert rule in proc.stdout
 
 
 def test_missing_repository_is_a_usage_error(tmp_path: pathlib.Path) -> None:

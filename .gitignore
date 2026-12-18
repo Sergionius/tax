@@ -46,6 +46,10 @@ ios/**/*.ipa
 ios/**/*.dSYM.zip
 ios/**/*.dSYM
 
+# Swift Package Manager
+ios/TaxKit/.build/
+ios/TaxKit/.swiftpm/
+
 # macOS
 .DS_Store
 

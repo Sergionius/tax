@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import TaxDomain
 
 enum ScreenshotScreen: String {
     case workspaces
@@ -9,6 +10,14 @@ enum ScreenshotScreen: String {
 }
 
 enum ScreenshotFixtures {
+    static func makeRepositories() -> MockRemoteRepositories {
+        MockRemoteRepositories(
+            workspaces: workspaces,
+            terminals: [primaryWorkspace.id: terminals],
+            files: [primaryWorkspace.id: rootFiles]
+        )
+    }
+
     static let primaryWorkspace = RemoteWorkspace(
         id: "workspace-atlas",
         projectID: "project-atlas",
