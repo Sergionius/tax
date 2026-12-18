@@ -16,7 +16,7 @@ public struct WorkspaceListView: View {
     }
 
     public var body: some View {
-        NavigationStack(path: Binding(get: { navigation.path }, set: navigation.set)) {
+        NavigationStack(path: Binding(get: { navigation.path }, set: { navigation.set($0) })) {
             Group {
                 if settings.remoteConfiguration == nil {
                     WorkspaceEmptyState(title: "Remote workspace not configured", icon: "desktopcomputer",
