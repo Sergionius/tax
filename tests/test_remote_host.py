@@ -3,6 +3,7 @@ import threading
 import time
 
 import pytest
+import requests
 
 from tax.file_service import ScopedFileService
 from tax.orca_runtime import (
@@ -13,7 +14,7 @@ from tax.orca_runtime import (
     TerminalEvent,
     Workspace,
 )
-from tax.remote_host import CONTROL_CHANNEL, TERMINAL_CHANNEL, RemoteHost
+from tax.remote_host import CONTROL_CHANNEL, TERMINAL_CHANNEL, PresenceReporter, RemoteHost
 from tax.remote_protocol import ControlMessage, MessageType, TerminalFrame, TerminalOpcode
 
 
@@ -409,6 +410,115 @@ def test_remote_host_quick_command_surfaces_runtime_incompatibility():
     error = response_messages(connection)[-1]
     assert error.type is MessageType.PROTOCOL_ERROR
     assert error.payload["code"] == "method_not_found"
+
+
+class FakeResponse:
+    def __init__(self, status_code=200):
+        self.status_code = status_code
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"status {self.status_code}")
+
+
+def wait_for(condition, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_presence_reporter_posts_payload_and_stops(monkeypatch):
+    posts = []
+    signals = [(15.0, False)]
+
+    def fake_sensor():
+        return signals[-1]
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        posts.append({"url": url, "json": json, "headers": headers, "timeout": timeout})
+        return FakeResponse()
+
+    monkeypatch.setattr("tax.remote_host.requests.post", fake_post)
+    reporter = PresenceReporter(
+        "https://backend.example/",
+        "secret-key",
+        "mac-main",
+        sensor=fake_sensor,
+        interval_seconds=0.05,
+    )
+
+    reporter.start()
+    try:
+        assert wait_for(lambda: len(posts) >= 1)
+        assert posts[0]["url"] == "https://backend.example/host-activity"
+        assert posts[0]["json"] == {"host_id": "mac-main", "idle_seconds": 15.0, "screen_locked": False}
+        assert posts[0]["headers"] == {"Authorization": "Bearer secret-key"}
+        assert posts[0]["timeout"] == 5
+        assert reporter.is_running
+
+        signals[-1] = (120.0, True)
+        assert wait_for(lambda: len(posts) >= 2)
+        assert posts[1]["json"] == {"host_id": "mac-main", "idle_seconds": 120.0, "screen_locked": True}
+    finally:
+        reporter.stop()
+
+    assert not reporter.is_running
+    posts.clear()
+    time.sleep(0.1)
+    assert posts == []
+
+
+def test_presence_reporter_skips_report_without_idle_signal(monkeypatch):
+    posts = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        posts.append({"url": url, "json": json})
+        return FakeResponse()
+
+    monkeypatch.setattr("tax.remote_host.requests.post", fake_post)
+    reporter = PresenceReporter(
+        "https://backend.example",
+        "secret-key",
+        "mac-main",
+        sensor=lambda: (None, False),
+        interval_seconds=0.02,
+    )
+
+    reporter.start()
+    try:
+        time.sleep(0.1)
+        assert posts == []
+    finally:
+        reporter.stop()
+    assert not reporter.is_running
+
+
+def test_presence_reporter_survives_network_errors(monkeypatch):
+    attempts = []
+
+    def flaky_post(url, json=None, headers=None, timeout=None):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise requests.ConnectionError("backend unreachable")
+        return FakeResponse()
+
+    monkeypatch.setattr("tax.remote_host.requests.post", flaky_post)
+    reporter = PresenceReporter(
+        "https://backend.example",
+        "secret-key",
+        "mac-main",
+        sensor=lambda: (3.0, False),
+        interval_seconds=0.02,
+    )
+
+    reporter.start()
+    try:
+        assert wait_for(lambda: len(attempts) >= 2)
+        assert reporter.is_running
+    finally:
+        reporter.stop()
+    assert not reporter.is_running
 
 
 def test_remote_host_rejects_plaintext_and_invalid_subscription_dimensions():

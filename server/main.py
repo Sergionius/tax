@@ -6,7 +6,7 @@ import time
 import uuid
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket, status
@@ -30,6 +30,18 @@ DEFAULT_REMOTE_HOST_ID = os.environ.get("TAX_REMOTE_HOST_ID", "mac-main")
 # Agent content storage is opt-in; retention maintenance runs hourly.
 DEFAULT_TASK_RETENTION_DAYS = 7
 TASK_RETENTION_INTERVAL_SECONDS = 3600
+
+# Presence-aware push deferral: while a fresh heartbeat reports the Mac user
+# as active, pushes are stored as deferred and flushed once the user leaves.
+DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS = 90.0
+DEFAULT_PRESENCE_TTL_SECONDS = 120.0
+DEFAULT_DEFERRED_MAX_AGE_SECONDS = 300.0
+DEFERRED_SCAN_INTERVAL_SECONDS = 15
+# Resolved from TAX_PRESENCE_* / TAX_DEFERRED_* env by resolve_presence_settings()
+# at startup; tests may override these module attributes directly.
+PRESENCE_IDLE_THRESHOLD_SECONDS = DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS
+PRESENCE_TTL_SECONDS = DEFAULT_PRESENCE_TTL_SECONDS
+DEFERRED_MAX_AGE_SECONDS = DEFAULT_DEFERRED_MAX_AGE_SECONDS
 
 # Public history projection for GET task/tasks: hides device_token and the legacy status/reply columns.
 TASK_HISTORY_COLUMNS = (
@@ -87,6 +99,35 @@ def resolve_content_settings() -> tuple[bool, int]:
     return store_content, retention_days
 
 
+def _resolve_positive_env_number(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a positive number, got {raw!r}") from error
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive number, got {raw!r}")
+    return value
+
+
+def resolve_presence_settings() -> tuple[float, float, float]:
+    """Resolve presence deferral thresholds at startup.
+
+    Raises ValueError when any TAX_PRESENCE_* / TAX_DEFERRED_* setting is not
+    a positive number; the lifespan turns this into a startup failure.
+    """
+    idle_threshold = _resolve_positive_env_number(
+        "TAX_PRESENCE_IDLE_THRESHOLD", DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS
+    )
+    ttl_seconds = _resolve_positive_env_number("TAX_PRESENCE_TTL_SECONDS", DEFAULT_PRESENCE_TTL_SECONDS)
+    max_age_seconds = _resolve_positive_env_number(
+        "TAX_DEFERRED_MAX_AGE_SECONDS", DEFAULT_DEFERRED_MAX_AGE_SECONDS
+    )
+    return idle_threshold, ttl_seconds, max_age_seconds
+
+
 def init_db():
     storage.initialize(DB_PATH)
 
@@ -111,6 +152,11 @@ async def retention_loop(retention_days: int) -> None:
 async def lifespan(app: FastAPI):
     # Invalid configuration must fail startup before the database is touched.
     store_content, retention_days = resolve_content_settings()
+    presence_idle_threshold, presence_ttl, deferred_max_age = resolve_presence_settings()
+    global PRESENCE_IDLE_THRESHOLD_SECONDS, PRESENCE_TTL_SECONDS, DEFERRED_MAX_AGE_SECONDS
+    PRESENCE_IDLE_THRESHOLD_SECONDS = presence_idle_threshold
+    PRESENCE_TTL_SECONDS = presence_ttl
+    DEFERRED_MAX_AGE_SECONDS = deferred_max_age
     init_db()
     # Startup maintenance (content purge + retention delete); a failure here
     # is a startup failure.
@@ -120,12 +166,16 @@ async def lifespan(app: FastAPI):
         log_event(logger, "startup_cleanup_failed", level=logging.ERROR, error=str(error))
         raise
     app.state.retention_task = asyncio.create_task(retention_loop(retention_days))
+    app.state.deferred_push_task = asyncio.create_task(deferred_push_loop())
     try:
         yield
     finally:
         app.state.retention_task.cancel()
+        app.state.deferred_push_task.cancel()
         with suppress(asyncio.CancelledError):
             await app.state.retention_task
+        with suppress(asyncio.CancelledError):
+            await app.state.deferred_push_task
 
 
 app = FastAPI(title="tax — Task Agent eXchange", lifespan=lifespan)
@@ -175,6 +225,12 @@ class PushPayload(BaseModel):
     orca_worktree_id: Optional[str] = ""
     orca_tab_id: Optional[str] = ""
     orca_pane_key: Optional[str] = ""
+
+
+class HostActivityPayload(BaseModel):
+    host_id: str = Field(default=DEFAULT_REMOTE_HOST_ID, max_length=256)
+    idle_seconds: float = Field(ge=0)
+    screen_locked: bool = False
 
 
 class DevicePreferences(BaseModel):
@@ -286,6 +342,101 @@ def should_send_push(mode: str, app_name: str) -> tuple[bool, Optional[str]]:
     return True, None
 
 
+def presence_is_active(host_id: str) -> bool:
+    """True while a fresh heartbeat reports the Mac user as active.
+
+    Missing, stale (older than PRESENCE_TTL_SECONDS) or unparseable presence
+    data means the signal is unavailable and the user must not be treated as
+    active — pushes then keep the immediate delivery behaviour.
+    """
+    conn = db_conn()
+    try:
+        row = storage.get_host_presence(conn, host_id)
+    finally:
+        conn.close()
+    if row is None or row["active"] != 1:
+        return False
+    updated_at = storage._parse_utc(row["updated_at"])
+    if updated_at is None:
+        return False
+    return datetime.now(timezone.utc) - updated_at <= timedelta(seconds=PRESENCE_TTL_SECONDS)
+
+
+async def flush_due_deferred_tasks() -> dict[str, int]:
+    """Deliver or expire tasks parked with push_status='deferred'.
+
+    A deferred row older than DEFERRED_MAX_AGE_SECONDS is skipped as expired
+    without a push. Every remaining deferred row is delivered through the
+    regular APNs path once the user has left the Mac: either a fresh heartbeat
+    reports inactivity, or no (fresh) presence data exists — which restores
+    the immediate-delivery behaviour.
+    """
+    conn = db_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, device_token, title, body, source, agent, app, "
+            "orca_terminal_handle, orca_worktree_id, created_at "
+            "FROM tasks WHERE push_status = 'deferred'"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    now = datetime.now(timezone.utc)
+    # One presence snapshot per flush cycle; rows park or deliver together.
+    user_away = not presence_is_active(DEFAULT_REMOTE_HOST_ID)
+    expired: list[str] = []
+    delivered = 0
+    for row in rows:
+        created_at = storage._parse_utc(row["created_at"])
+        if created_at is not None and now - created_at > timedelta(seconds=DEFERRED_MAX_AGE_SECONDS):
+            expired.append(row["id"])
+        elif user_away:
+            await send_apns(
+                row["device_token"],
+                row["title"] or "",
+                row["body"] or "",
+                row["id"],
+                row["app"] or "",
+                row["source"] or "",
+                row["agent"] or "",
+                DEFAULT_REMOTE_HOST_ID,
+                row["orca_worktree_id"] or "",
+                row["orca_terminal_handle"] or "",
+            )
+            delivered += 1
+
+    if expired:
+        marked_at = now_iso()
+        conn = db_conn()
+        try:
+            conn.executemany(
+                "UPDATE tasks SET push_status = 'skipped', apns_reason = 'deferred_expired', updated_at = ? "
+                "WHERE id = ? AND push_status = 'deferred'",
+                [(marked_at, task_id) for task_id in expired],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    if delivered or expired:
+        log_event(logger, "deferred_flush", delivered=delivered, expired=len(expired))
+    return {"delivered": delivered, "expired": len(expired)}
+
+
+async def deferred_push_loop() -> None:
+    """Periodic flush of deferred pushes between short-lived connections.
+
+    Periodic failures are logged without content and retried on the next
+    iteration; the loop only ends when cancelled at shutdown.
+    """
+    while True:
+        await asyncio.sleep(DEFERRED_SCAN_INTERVAL_SECONDS)
+        try:
+            await flush_due_deferred_tasks()
+        except Exception as error:
+            log_event(logger, "deferred_flush_failed", level=logging.ERROR, error=str(error))
+            continue
+
+
 @app.websocket("/relay/{role}")
 async def relay_socket(websocket: WebSocket, role: str, host_id: str, device_id: str):
     authorization = websocket.headers.get("authorization", "")
@@ -312,9 +463,16 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
     device_token = payload.device_token or (registration["token"] if registration else None)
     mode = push_mode_for(registration)
     send_push, skip_reason = should_send_push(mode, payload.app or "")
-    push_enqueued = bool(send_push and device_token)
-    if not push_enqueued:
+    host_id = payload.host_id or DEFAULT_REMOTE_HOST_ID
+    push_allowed = bool(send_push and device_token)
+    # While a fresh heartbeat reports the Mac user as active, hold the push as
+    # deferred; the flush loop delivers it once the user has left the Mac.
+    push_deferred = push_allowed and presence_is_active(host_id)
+    push_enqueued = push_allowed and not push_deferred
+    if not push_allowed:
         skip_reason = skip_reason or "device_token_missing"
+    elif push_deferred:
+        skip_reason = "user_active_mac"
 
     log_event(
         logger,
@@ -358,7 +516,7 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
                 payload.orca_worktree_id,
                 payload.orca_tab_id,
                 payload.orca_pane_key,
-                "queued" if push_enqueued else "skipped",
+                "deferred" if push_deferred else ("queued" if push_enqueued else "skipped"),
                 "sandbox" if APNS_USE_SANDBOX else "production",
                 skip_reason or "",
                 created_at,
@@ -369,7 +527,9 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
     finally:
         conn.close()
 
-    if push_enqueued:
+    if push_deferred:
+        log_event(logger, "apns_deferred", task_id=task_id, host_id=host_id)
+    elif push_enqueued:
         background_tasks.add_task(
             send_apns,
             device_token or "",
@@ -379,7 +539,7 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
             payload.app or "",
             payload.source or "",
             payload.agent or "",
-            payload.host_id or DEFAULT_REMOTE_HOST_ID,
+            host_id,
             payload.orca_worktree_id or "",
             payload.orca_terminal_handle or "",
         )
@@ -391,8 +551,29 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
         "ok": True,
         "task_id": task_id,
         "push_enqueued": push_enqueued,
+        "push_deferred": push_deferred,
         "push_skip_reason": skip_reason,
     }
+
+
+@app.post("/host-activity", dependencies=[Depends(require_api_key)])
+async def host_activity(payload: HostActivityPayload):
+    active = payload.idle_seconds < PRESENCE_IDLE_THRESHOLD_SECONDS and not payload.screen_locked
+    conn = db_conn()
+    try:
+        storage.upsert_host_presence(
+            conn,
+            host_id=payload.host_id,
+            idle_seconds=payload.idle_seconds,
+            screen_locked=payload.screen_locked,
+            active=active,
+            updated_at=now_iso(),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    log_event(logger, "host_activity", host_id=payload.host_id, active=active)
+    return {"ok": True, "active": active}
 
 
 @app.get("/task/{task_id}", dependencies=[Depends(require_api_key)])

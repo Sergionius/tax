@@ -10,18 +10,106 @@ import threading
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Tuple
+
+import requests
 
 from tax.e2ee import decode_key
 from tax.file_service import FileServiceError, ScopedFileService
 from tax.logging_utils import configure_logging, log_event
 from tax.orca_runtime import OrcaRuntimeAdapter, OrcaRuntimeError, TerminalEventStream, WorkspaceRuntime
+from tax.presence import screen_is_locked, system_idle_seconds
 from tax.relay_client import EncryptedRelayConnection
 from tax.remote_protocol import ControlMessage, MessageType, TerminalFrame, TerminalOpcode
 
 CONTROL_CHANNEL = 1
 TERMINAL_CHANNEL = 2
 logger = configure_logging("tax-remote-host")
+
+# Heartbeat cadence and HTTP budget for presence reports to the backend.
+PRESENCE_REPORT_INTERVAL_SECONDS = 30
+PRESENCE_REPORT_TIMEOUT_SECONDS = 5
+
+# A sensor collects the raw Mac presence signals: (idle_seconds, screen_locked).
+PresenceSensor = Callable[[], Tuple[Optional[float], bool]]
+
+
+def default_presence_sensor() -> Tuple[Optional[float], bool]:
+    """Collect current idle time and screen-lock state from the local Mac session."""
+    return system_idle_seconds(), screen_is_locked()
+
+
+class PresenceReporter:
+    """Daemon heartbeat posting Mac presence signals to ``POST /host-activity``.
+
+    Reports are best-effort: HTTP and network failures are logged as warnings and
+    the heartbeat keeps running. A missing idle signal (``None``) skips the report
+    entirely so the server treats presence as stale and delivers pushes at once.
+    """
+
+    def __init__(
+        self,
+        server: str,
+        api_key: str,
+        host_id: str,
+        sensor: PresenceSensor = default_presence_sensor,
+        interval_seconds: float = PRESENCE_REPORT_INTERVAL_SECONDS,
+        timeout_seconds: float = PRESENCE_REPORT_TIMEOUT_SECONDS,
+    ):
+        self._server = server.rstrip("/")
+        self._api_key = api_key
+        self._host_id = host_id
+        self._sensor = sensor
+        self._interval_seconds = interval_seconds
+        self._timeout_seconds = timeout_seconds
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="tax-presence-reporter", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+        self._thread = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _run(self) -> None:
+        while True:
+            self._report_once()
+            if self._stop.wait(self._interval_seconds):
+                return
+
+    def _report_once(self) -> None:
+        idle_seconds, screen_locked = self._sensor()
+        if idle_seconds is None:
+            # No fresh idle signal: stay silent and let the server flush pushes immediately.
+            return
+        try:
+            response = requests.post(
+                f"{self._server}/host-activity",
+                json={"host_id": self._host_id, "idle_seconds": idle_seconds, "screen_locked": screen_locked},
+                headers={"Authorization": f"Bearer {self._api_key}"},
+                timeout=self._timeout_seconds,
+            )
+            response.raise_for_status()
+        except (OSError, requests.RequestException) as error:
+            log_event(
+                logger,
+                "presence_report_failed",
+                level=logging.WARNING,
+                host_id=self._host_id,
+                error=str(error),
+            )
 
 
 class OperationDeduplicator:
@@ -483,6 +571,7 @@ def run_remote_host(
     device_id: str,
     e2ee_key: str,
     orca_pairing_code_file: Path,
+    report_presence: bool = True,
 ) -> None:
     secret = decode_key(e2ee_key)
     runtime = OrcaRuntimeAdapter(pairing_code_file=orca_pairing_code_file)
@@ -490,10 +579,16 @@ def run_remote_host(
     if diagnostic.state == "incompatible":
         missing = ", ".join(diagnostic.missing_capabilities)
         raise OrcaRuntimeError("runtime_incompatible", f"Orca Runtime is incompatible; missing: {missing}")
-    with EncryptedRelayConnection.connect(
-        server, api_key, secret, role="host", host_id=host_id, device_id=device_id
-    ) as connection:
-        RemoteHost(runtime, connection).run()
+    reporter = PresenceReporter(server, api_key, host_id)
+    if report_presence:
+        reporter.start()
+    try:
+        with EncryptedRelayConnection.connect(
+            server, api_key, secret, role="host", host_id=host_id, device_id=device_id
+        ) as connection:
+            RemoteHost(runtime, connection).run()
+    finally:
+        reporter.stop()
 
 
 def stable_generation(value: str) -> int:

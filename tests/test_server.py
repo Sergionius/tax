@@ -182,6 +182,7 @@ def test_openapi_exposes_exact_operation_set():
     }
     assert operations == {
         "POST /push",
+        "POST /host-activity",
         "GET /task/{task_id}",
         "GET /tasks",
         "GET /health",
@@ -699,6 +700,321 @@ def test_retention_boundary_is_strict_and_uses_utc(tmp_path):
         conn.close()
     assert result["deleted_tasks"] == 3
     assert remaining == {"utc-boundary", "offset-boundary"}
+
+
+def test_initialize_creates_host_presence_table(tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+
+    assert table_columns(db_path, "host_presence") == [
+        "host_id",
+        "idle_seconds",
+        "screen_locked",
+        "active",
+        "updated_at",
+    ]
+    # Repeated initialization must tolerate the existing table.
+    storage.initialize(db_path)
+    assert table_columns(db_path, "host_presence") == [
+        "host_id",
+        "idle_seconds",
+        "screen_locked",
+        "active",
+        "updated_at",
+    ]
+
+
+def test_upsert_host_presence_overwrites_row(tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+    conn = storage.connect(db_path)
+    try:
+        storage.upsert_host_presence(
+            conn,
+            host_id="mac-main",
+            idle_seconds=4.5,
+            screen_locked=False,
+            active=True,
+            updated_at="2026-12-23T10:00:00+00:00",
+        )
+        row = storage.get_host_presence(conn, "mac-main")
+        assert row["host_id"] == "mac-main"
+        assert row["idle_seconds"] == 4.5
+        assert row["screen_locked"] == 0
+        assert row["active"] == 1
+        assert row["updated_at"] == "2026-12-23T10:00:00+00:00"
+
+        # Second upsert on the same host overwrites every column instead of adding a row.
+        storage.upsert_host_presence(
+            conn,
+            host_id="mac-main",
+            idle_seconds=95.0,
+            screen_locked=True,
+            active=False,
+            updated_at="2026-12-23T10:01:00+00:00",
+        )
+        conn.commit()
+        rows = conn.execute("SELECT * FROM host_presence").fetchall()
+        assert len(rows) == 1
+        row = storage.get_host_presence(conn, "mac-main")
+        assert row["idle_seconds"] == 95.0
+        assert row["screen_locked"] == 1
+        assert row["active"] == 0
+        assert row["updated_at"] == "2026-12-23T10:01:00+00:00"
+    finally:
+        conn.close()
+
+
+def test_get_host_presence_missing_row_returns_none(tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+    conn = storage.connect(db_path)
+    try:
+        assert storage.get_host_presence(conn, "ghost-host") is None
+    finally:
+        conn.close()
+
+
+def set_host_presence(db_path: Path, *, active: bool, age_seconds: float = 0.0, host_id: str = "mac-main") -> None:
+    """Seed one host_presence row with a controllable heartbeat age."""
+    updated_at = (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).isoformat()
+    conn = storage.connect(db_path)
+    try:
+        storage.upsert_host_presence(
+            conn,
+            host_id=host_id,
+            idle_seconds=0.0 if active else 999.0,
+            screen_locked=False,
+            active=active,
+            updated_at=updated_at,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_resolve_presence_settings_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv("TAX_PRESENCE_IDLE_THRESHOLD", raising=False)
+    monkeypatch.delenv("TAX_PRESENCE_TTL_SECONDS", raising=False)
+    monkeypatch.delenv("TAX_DEFERRED_MAX_AGE_SECONDS", raising=False)
+    assert main.resolve_presence_settings() == (90.0, 120.0, 300.0)
+    assert main.DEFERRED_SCAN_INTERVAL_SECONDS == 15
+    monkeypatch.setenv("TAX_PRESENCE_IDLE_THRESHOLD", "45")
+    monkeypatch.setenv("TAX_PRESENCE_TTL_SECONDS", "60")
+    monkeypatch.setenv("TAX_DEFERRED_MAX_AGE_SECONDS", "30")
+    assert main.resolve_presence_settings() == (45.0, 60.0, 30.0)
+
+
+@pytest.mark.parametrize("name", ["TAX_PRESENCE_IDLE_THRESHOLD", "TAX_PRESENCE_TTL_SECONDS", "TAX_DEFERRED_MAX_AGE_SECONDS"])
+@pytest.mark.parametrize("value", ["abc", "0", "-5", "2.5s"])
+def test_invalid_presence_settings_rejected_at_startup(monkeypatch, tmp_path, name, value):
+    make_client(monkeypatch, tmp_path, env={name: value})
+    with pytest.raises(ValueError):
+        with TestClient(main.app):
+            pass
+
+
+def test_presence_is_active_requires_fresh_active_heartbeat(monkeypatch, tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+    monkeypatch.setattr(main, "DB_PATH", str(db_path))
+
+    assert main.presence_is_active("mac-main") is False
+    set_host_presence(db_path, active=True, age_seconds=10)
+    assert main.presence_is_active("mac-main") is True
+    set_host_presence(db_path, active=True, age_seconds=main.PRESENCE_TTL_SECONDS + 5)
+    assert main.presence_is_active("mac-main") is False
+    set_host_presence(db_path, active=False, age_seconds=10)
+    assert main.presence_is_active("mac-main") is False
+
+    # An unparseable heartbeat timestamp is treated as stale, not active.
+    conn = storage.connect(db_path)
+    try:
+        conn.execute("UPDATE host_presence SET active = 1, updated_at = 'not-a-timestamp'")
+        conn.commit()
+    finally:
+        conn.close()
+    assert main.presence_is_active("mac-main") is False
+
+
+def test_host_activity_stores_presence_snapshot(monkeypatch, tmp_path):
+    with make_client(monkeypatch, tmp_path) as client:
+        # Unauthenticated heartbeats are rejected like every other endpoint.
+        assert client.post("/host-activity", json={"idle_seconds": 1.0}).status_code == 401
+
+        assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": 4.5}).json() == {
+            "ok": True,
+            "active": True,
+        }
+        assert client.post(
+            "/host-activity", headers=AUTH, json={"host_id": "mac-main", "idle_seconds": 120.0, "screen_locked": False}
+        ).json() == {"ok": True, "active": False}
+        # Negative idle times are rejected by the payload model.
+        assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": -1}).status_code == 422
+
+        conn = main.db_conn()
+        try:
+            row = storage.get_host_presence(conn, "mac-main")
+        finally:
+            conn.close()
+
+    assert row["idle_seconds"] == 120.0
+    assert row["screen_locked"] == 0
+    assert row["active"] == 0
+    # The server stamps updated_at itself; it must stay UTC-aware.
+    assert row["updated_at"].endswith("+00:00")
+    assert storage._parse_utc(row["updated_at"]) is not None
+
+
+def test_push_defers_while_user_active_at_mac(monkeypatch, tmp_path):
+    sent = []
+    stub_apns(monkeypatch, sent)
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        set_host_presence(db_path, active=True)
+        created = push(client, "token").json()
+        task = client.get(f"/task/{created['task_id']}", headers=AUTH).json()["task"]
+
+    assert created["push_deferred"] is True
+    assert created["push_skip_reason"] == "user_active_mac"
+    assert created["push_enqueued"] is False
+    assert sent == []
+    assert task["push_status"] == "deferred"
+    stored = stored_task(db_path, created["task_id"])
+    assert stored["push_status"] == "deferred"
+    assert stored["apns_reason"] == "user_active_mac"
+
+
+def test_push_delivers_immediately_when_screen_locked(monkeypatch, tmp_path):
+    sent = []
+    stub_apns(monkeypatch, sent)
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        assert client.post(
+            "/host-activity", headers=AUTH, json={"idle_seconds": 1.0, "screen_locked": True}
+        ).json() == {"ok": True, "active": False}
+        created = push(client, "token").json()
+
+    assert created["push_deferred"] is False
+    assert created["push_enqueued"] is True
+    assert len(sent) == 1
+    assert stored_task(db_path, created["task_id"])["push_status"] == "queued"
+
+
+def test_push_delivers_immediately_without_or_stale_presence(monkeypatch, tmp_path):
+    sent = []
+    stub_apns(monkeypatch, sent)
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        # No heartbeat at all: immediate delivery as before.
+        fresh = push(client, "token").json()
+        assert fresh["push_deferred"] is False
+        # A heartbeat older than the presence TTL must not defer either.
+        set_host_presence(db_path, active=True, age_seconds=main.PRESENCE_TTL_SECONDS + 30)
+        stale = push(client, "token").json()
+        assert stale["push_deferred"] is False
+
+    assert fresh["push_enqueued"] is True
+    assert stale["push_enqueued"] is True
+    assert len(sent) == 2
+
+
+def test_host_activity_report_then_flush_delivers_deferred_push(monkeypatch, tmp_path):
+    sent = []
+    db_path = tmp_path / "tax.db"
+
+    async def fake_apns_send(_config, _logger, device_token, title, body, task_id, *args):
+        sent.append((device_token, title, body, task_id, args))
+        return main.apns.APNSResult(status="sent", environment="sandbox", status_code=200, apns_id="flush-apns-1")
+
+    monkeypatch.setattr(main.apns, "send", fake_apns_send)
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": 5.0}).json() == {
+            "ok": True,
+            "active": True,
+        }
+        created = push(client, "token").json()
+        assert created["push_deferred"] is True
+        assert sent == []
+        # The user has since left the Mac: idle above the threshold.
+        assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": 180.0}).json() == {
+            "ok": True,
+            "active": False,
+        }
+        result = asyncio.run(main.flush_due_deferred_tasks())
+        stored = stored_task(db_path, created["task_id"])
+
+    assert result == {"delivered": 1, "expired": 0}
+    assert sent[0][0] == "token"
+    assert sent[0][1:4] == ("done", "task finished", created["task_id"])
+    assert sent[0][4][-3:] == ("mac-main", "", "session-123")
+    # The real APNs path recorded its result on the task row.
+    assert stored["push_status"] == "sent"
+    assert stored["push_attempted_at"] is not None
+    assert stored["apns_id"] == "flush-apns-1"
+    assert stored["push_environment"] == "sandbox"
+
+
+def test_flush_expires_old_deferred_and_keeps_recent_while_user_active(monkeypatch, tmp_path):
+    sent = []
+    stub_apns(monkeypatch, sent)
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        set_host_presence(db_path, active=True)
+        old = push(client, "token").json()
+        recent = push(client, "token").json()
+        assert old["push_deferred"] is True and recent["push_deferred"] is True
+
+        old_created = (datetime.now(timezone.utc) - timedelta(seconds=main.DEFERRED_MAX_AGE_SECONDS + 10)).isoformat()
+        conn = main.db_conn()
+        try:
+            conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?", (old_created, old["task_id"]))
+            conn.commit()
+        finally:
+            conn.close()
+
+        result = asyncio.run(main.flush_due_deferred_tasks())
+        old_stored = stored_task(db_path, old["task_id"])
+        recent_stored = stored_task(db_path, recent["task_id"])
+
+    assert result == {"delivered": 0, "expired": 1}
+    assert old_stored["push_status"] == "skipped"
+    assert old_stored["apns_reason"] == "deferred_expired"
+    assert recent_stored["push_status"] == "deferred"
+    assert sent == []
+
+
+def test_deferred_push_task_cancels_on_shutdown(monkeypatch, tmp_path):
+    with make_client(monkeypatch, tmp_path):
+        task = main.app.state.deferred_push_task
+        assert not task.done()
+    assert task.done()
+    assert task.cancelled()
+
+
+def test_deferred_push_loop_survives_errors_without_logging_content(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr(main, "DEFERRED_SCAN_INTERVAL_SECONDS", 0.01)
+    calls = []
+
+    async def flaky_flush():
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("simulated transient failure")
+
+    monkeypatch.setattr(main, "flush_due_deferred_tasks", flaky_flush)
+    with caplog.at_level("ERROR"):
+        with make_client(monkeypatch, tmp_path):
+            deadline = time.monotonic() + 5
+            while len(calls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+
+    assert len(calls) >= 2
+    assert "simulated transient failure" in caplog.text
 
 
 @pytest.mark.parametrize("value", ["abc", "0", "-3", "2.5", "7 days", "1e1"])
