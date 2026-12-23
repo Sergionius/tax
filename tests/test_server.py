@@ -701,6 +701,79 @@ def test_retention_boundary_is_strict_and_uses_utc(tmp_path):
     assert remaining == {"utc-boundary", "offset-boundary"}
 
 
+def test_initialize_creates_host_presence_table(tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+
+    assert table_columns(db_path, "host_presence") == [
+        "host_id",
+        "idle_seconds",
+        "screen_locked",
+        "active",
+        "updated_at",
+    ]
+    # Repeated initialization must tolerate the existing table.
+    storage.initialize(db_path)
+    assert table_columns(db_path, "host_presence") == [
+        "host_id",
+        "idle_seconds",
+        "screen_locked",
+        "active",
+        "updated_at",
+    ]
+
+
+def test_upsert_host_presence_overwrites_row(tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+    conn = storage.connect(db_path)
+    try:
+        storage.upsert_host_presence(
+            conn,
+            host_id="mac-main",
+            idle_seconds=4.5,
+            screen_locked=False,
+            active=True,
+            updated_at="2026-12-23T10:00:00+00:00",
+        )
+        row = storage.get_host_presence(conn, "mac-main")
+        assert row["host_id"] == "mac-main"
+        assert row["idle_seconds"] == 4.5
+        assert row["screen_locked"] == 0
+        assert row["active"] == 1
+        assert row["updated_at"] == "2026-12-23T10:00:00+00:00"
+
+        # Second upsert on the same host overwrites every column instead of adding a row.
+        storage.upsert_host_presence(
+            conn,
+            host_id="mac-main",
+            idle_seconds=95.0,
+            screen_locked=True,
+            active=False,
+            updated_at="2026-12-23T10:01:00+00:00",
+        )
+        conn.commit()
+        rows = conn.execute("SELECT * FROM host_presence").fetchall()
+        assert len(rows) == 1
+        row = storage.get_host_presence(conn, "mac-main")
+        assert row["idle_seconds"] == 95.0
+        assert row["screen_locked"] == 1
+        assert row["active"] == 0
+        assert row["updated_at"] == "2026-12-23T10:01:00+00:00"
+    finally:
+        conn.close()
+
+
+def test_get_host_presence_missing_row_returns_none(tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+    conn = storage.connect(db_path)
+    try:
+        assert storage.get_host_presence(conn, "ghost-host") is None
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("value", ["abc", "0", "-3", "2.5", "7 days", "1e1"])
 def test_invalid_retention_days_rejected_at_startup(monkeypatch, tmp_path, value):
     make_client(monkeypatch, tmp_path, env={"TAX_TASK_RETENTION_DAYS": value})

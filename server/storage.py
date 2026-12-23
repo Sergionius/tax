@@ -59,6 +59,15 @@ def initialize(path: str) -> None:
                 updated_at TEXT
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS host_presence (
+                host_id TEXT PRIMARY KEY,
+                idle_seconds REAL,
+                screen_locked INTEGER,
+                active INTEGER,
+                updated_at TEXT
+            )
+        """)
         _add_missing_columns(
             conn,
             "tasks",
@@ -82,6 +91,35 @@ def initialize(path: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def upsert_host_presence(
+    conn: sqlite3.Connection,
+    *,
+    host_id: str,
+    idle_seconds: float | None,
+    screen_locked: bool,
+    active: bool,
+    updated_at: str,
+) -> None:
+    """Insert or overwrite the presence snapshot for a single host."""
+    conn.execute(
+        """
+        INSERT INTO host_presence (host_id, idle_seconds, screen_locked, active, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(host_id) DO UPDATE SET
+            idle_seconds = excluded.idle_seconds,
+            screen_locked = excluded.screen_locked,
+            active = excluded.active,
+            updated_at = excluded.updated_at
+        """,
+        (host_id, idle_seconds, int(screen_locked), int(active), updated_at),
+    )
+
+
+def get_host_presence(conn: sqlite3.Connection, host_id: str) -> sqlite3.Row | None:
+    """Return the presence row for a host, or None when it has never reported."""
+    return conn.execute("SELECT * FROM host_presence WHERE host_id = ?", (host_id,)).fetchone()
 
 
 def _parse_utc(value: str | None) -> datetime | None:
