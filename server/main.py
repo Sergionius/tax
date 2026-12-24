@@ -36,12 +36,14 @@ TASK_RETENTION_INTERVAL_SECONDS = 3600
 DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS = 90.0
 DEFAULT_PRESENCE_TTL_SECONDS = 120.0
 DEFAULT_DEFERRED_MAX_AGE_SECONDS = 300.0
+DEFAULT_AWAY_DEBOUNCE_SECONDS = 60.0
 DEFERRED_SCAN_INTERVAL_SECONDS = 15
 # Resolved from TAX_PRESENCE_* / TAX_DEFERRED_* env by resolve_presence_settings()
 # at startup; tests may override these module attributes directly.
 PRESENCE_IDLE_THRESHOLD_SECONDS = DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS
 PRESENCE_TTL_SECONDS = DEFAULT_PRESENCE_TTL_SECONDS
 DEFERRED_MAX_AGE_SECONDS = DEFAULT_DEFERRED_MAX_AGE_SECONDS
+AWAY_DEBOUNCE_SECONDS = DEFAULT_AWAY_DEBOUNCE_SECONDS
 
 # Public history projection for GET task/tasks: hides device_token and the legacy status/reply columns.
 TASK_HISTORY_COLUMNS = (
@@ -112,7 +114,7 @@ def _resolve_positive_env_number(name: str, default: float) -> float:
     return value
 
 
-def resolve_presence_settings() -> tuple[float, float, float]:
+def resolve_presence_settings() -> tuple[float, float, float, float]:
     """Resolve presence deferral thresholds at startup.
 
     Raises ValueError when any TAX_PRESENCE_* / TAX_DEFERRED_* setting is not
@@ -125,7 +127,8 @@ def resolve_presence_settings() -> tuple[float, float, float]:
     max_age_seconds = _resolve_positive_env_number(
         "TAX_DEFERRED_MAX_AGE_SECONDS", DEFAULT_DEFERRED_MAX_AGE_SECONDS
     )
-    return idle_threshold, ttl_seconds, max_age_seconds
+    away_debounce = _resolve_positive_env_number("TAX_AWAY_DEBOUNCE_SECONDS", DEFAULT_AWAY_DEBOUNCE_SECONDS)
+    return idle_threshold, ttl_seconds, max_age_seconds, away_debounce
 
 
 def init_db():
@@ -152,11 +155,12 @@ async def retention_loop(retention_days: int) -> None:
 async def lifespan(app: FastAPI):
     # Invalid configuration must fail startup before the database is touched.
     store_content, retention_days = resolve_content_settings()
-    presence_idle_threshold, presence_ttl, deferred_max_age = resolve_presence_settings()
-    global PRESENCE_IDLE_THRESHOLD_SECONDS, PRESENCE_TTL_SECONDS, DEFERRED_MAX_AGE_SECONDS
+    presence_idle_threshold, presence_ttl, deferred_max_age, away_debounce = resolve_presence_settings()
+    global PRESENCE_IDLE_THRESHOLD_SECONDS, PRESENCE_TTL_SECONDS, DEFERRED_MAX_AGE_SECONDS, AWAY_DEBOUNCE_SECONDS
     PRESENCE_IDLE_THRESHOLD_SECONDS = presence_idle_threshold
     PRESENCE_TTL_SECONDS = presence_ttl
     DEFERRED_MAX_AGE_SECONDS = deferred_max_age
+    AWAY_DEBOUNCE_SECONDS = away_debounce
     init_db()
     # Startup maintenance (content purge + retention delete); a failure here
     # is a startup failure.
@@ -362,14 +366,44 @@ def presence_is_active(host_id: str) -> bool:
     return datetime.now(timezone.utc) - updated_at <= timedelta(seconds=PRESENCE_TTL_SECONDS)
 
 
+def user_has_left(host_id: str) -> bool:
+    """True once the user's absence is confirmed enough to flush parked pushes.
+
+    Absence is treated as confirmed when presence data is missing, stale
+    (older than PRESENCE_TTL_SECONDS) or unparseable — the immediate-delivery
+    fallback — or when a fresh heartbeat reports inactivity that has been
+    sustained for AWAY_DEBOUNCE_SECONDS since the last active heartbeat.
+    The debounce absorbs brief input pauses (for example reading a response
+    without touching the mouse) that cross the idle threshold momentarily.
+    """
+    conn = db_conn()
+    try:
+        row = storage.get_host_presence(conn, host_id)
+    finally:
+        conn.close()
+    if row is None:
+        return True
+    updated_at = storage._parse_utc(row["updated_at"])
+    if updated_at is None or datetime.now(timezone.utc) - updated_at > timedelta(seconds=PRESENCE_TTL_SECONDS):
+        return True
+    if row["active"] == 1:
+        return False
+    last_active_at = storage._parse_utc(row["last_active_at"])
+    if last_active_at is None:
+        # Inactive without a known last-active heartbeat: nothing to debounce.
+        return True
+    return datetime.now(timezone.utc) - last_active_at >= timedelta(seconds=AWAY_DEBOUNCE_SECONDS)
+
+
 async def flush_due_deferred_tasks() -> dict[str, int]:
     """Deliver or expire tasks parked with push_status='deferred'.
 
     A deferred row older than DEFERRED_MAX_AGE_SECONDS is skipped as expired
     without a push. Every remaining deferred row is delivered through the
-    regular APNs path once the user has left the Mac: either a fresh heartbeat
-    reports inactivity, or no (fresh) presence data exists — which restores
-    the immediate-delivery behaviour.
+    regular APNs path once the user's absence is confirmed (user_has_left):
+    either a fresh heartbeat has reported inactivity for the away debounce
+    window, or no (fresh) presence data exists — which restores the
+    immediate-delivery behaviour.
     """
     conn = db_conn()
     try:
@@ -383,7 +417,7 @@ async def flush_due_deferred_tasks() -> dict[str, int]:
 
     now = datetime.now(timezone.utc)
     # One presence snapshot per flush cycle; rows park or deliver together.
-    user_away = not presence_is_active(DEFAULT_REMOTE_HOST_ID)
+    user_away = user_has_left(DEFAULT_REMOTE_HOST_ID)
     expired: list[str] = []
     delivered = 0
     for row in rows:

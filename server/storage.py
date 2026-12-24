@@ -65,7 +65,8 @@ def initialize(path: str) -> None:
                 idle_seconds REAL,
                 screen_locked INTEGER,
                 active INTEGER,
-                updated_at TEXT
+                updated_at TEXT,
+                last_active_at TEXT
             )
         """)
         _add_missing_columns(
@@ -88,6 +89,9 @@ def initialize(path: str) -> None:
             },
         )
         _add_missing_columns(conn, "device_tokens", {"preferences": "TEXT"})
+        # Existing deployments created host_presence before the away debounce
+        # needed a timestamp of the last active heartbeat.
+        _add_missing_columns(conn, "host_presence", {"last_active_at": "TEXT"})
         conn.commit()
     finally:
         conn.close()
@@ -102,18 +106,27 @@ def upsert_host_presence(
     active: bool,
     updated_at: str,
 ) -> None:
-    """Insert or overwrite the presence snapshot for a single host."""
+    """Insert or overwrite the presence snapshot for a single host.
+
+    ``last_active_at`` tracks the most recent heartbeat that reported the user
+    as active: an active report refreshes it, an inactive report keeps the
+    previous value so callers can measure how long the away state has lasted.
+    """
     conn.execute(
         """
-        INSERT INTO host_presence (host_id, idle_seconds, screen_locked, active, updated_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO host_presence (host_id, idle_seconds, screen_locked, active, updated_at, last_active_at)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(host_id) DO UPDATE SET
             idle_seconds = excluded.idle_seconds,
             screen_locked = excluded.screen_locked,
             active = excluded.active,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            last_active_at = CASE
+                WHEN excluded.active = 1 THEN excluded.last_active_at
+                ELSE host_presence.last_active_at
+            END
         """,
-        (host_id, idle_seconds, int(screen_locked), int(active), updated_at),
+        (host_id, idle_seconds, int(screen_locked), int(active), updated_at, updated_at if active else None),
     )
 
 
