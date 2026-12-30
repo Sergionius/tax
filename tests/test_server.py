@@ -131,12 +131,30 @@ def test_migrates_existing_database(monkeypatch, tmp_path):
     # legacy context/logs are purged while every other legacy value survives.
     assert {key: stored[key] for key in legacy_row} == {**legacy_row, "context": "", "logs": ""}
     assert stored["push_status"] is None
-    assert {"source", "agent", "app", "orca_terminal_handle", "orca_worktree_id", "orca_tab_id", "orca_pane_key"} <= task_columns
-    assert {"push_status", "push_attempted_at", "push_environment", "apns_status_code", "apns_reason", "apns_id"} <= task_columns
+    assert {
+        "source",
+        "agent",
+        "app",
+        "host_id",
+        "orca_terminal_handle",
+        "orca_worktree_id",
+        "orca_tab_id",
+        "orca_pane_key",
+    } <= task_columns
+    assert {
+        "push_status",
+        "push_attempted_at",
+        "push_environment",
+        "apns_status_code",
+        "apns_reason",
+        "deferred_release_reason",
+        "apns_id",
+    } <= task_columns
     assert "preferences" in token_columns
     # New pushes work on the migrated database without touching legacy columns.
     assert new_task["status"] is None
     assert new_task["reply"] is None
+    assert new_task["host_id"] == main.DEFAULT_REMOTE_HOST_ID
 
 
 def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monkeypatch, tmp_path):
@@ -159,6 +177,7 @@ def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monke
         "source",
         "agent",
         "app",
+        "host_id",
         "orca_terminal_handle",
         "orca_worktree_id",
         "orca_tab_id",
@@ -168,6 +187,7 @@ def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monke
         "push_environment",
         "apns_status_code",
         "apns_reason",
+        "deferred_release_reason",
         "apns_id",
         "created_at",
         "updated_at",
@@ -176,13 +196,13 @@ def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monke
 
 def test_openapi_exposes_exact_operation_set():
     operations = {
-        f"{method.upper()} {path}"
-        for path, methods in main.app.openapi()["paths"].items()
-        for method in methods
+        f"{method.upper()} {path}" for path, methods in main.app.openapi()["paths"].items() for method in methods
     }
     assert operations == {
         "POST /push",
         "POST /host-activity",
+        "POST /task/{task_id}/read",
+        "POST /tasks/read",
         "GET /task/{task_id}",
         "GET /tasks",
         "GET /health",
@@ -285,6 +305,60 @@ def test_push_without_registered_device_is_stored_and_skipped(monkeypatch, tmp_p
     assert sent == []
 
 
+def test_read_operations_are_precise_and_idempotent(monkeypatch, tmp_path):
+    stub_apns(monkeypatch, sent=[])
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        active = client.post("/host-activity", headers=AUTH, json={"host_id": "host-a", "idle_seconds": 1}).json()
+        assert active["active"] is True
+        first = client.post(
+            "/push",
+            headers=AUTH,
+            json={
+                "device_token": "token",
+                "title": "a",
+                "body": "a",
+                "app": "tax",
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-a",
+            },
+        ).json()
+        second = client.post(
+            "/push",
+            headers=AUTH,
+            json={
+                "device_token": "token",
+                "title": "b",
+                "body": "b",
+                "app": "tax",
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-b",
+            },
+        ).json()
+        assert client.post(f"/task/{first['task_id']}/read", headers=AUTH).json() == {"ok": True, "marked": True}
+        assert client.post(f"/task/{first['task_id']}/read", headers=AUTH).json() == {"ok": True, "marked": False}
+        assert client.post(
+            "/tasks/read",
+            headers=AUTH,
+            json={
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-b",
+            },
+        ).json() == {"ok": True, "marked": 1}
+        assert client.post(
+            "/tasks/read",
+            headers=AUTH,
+            json={
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-b",
+            },
+        ).json() == {"ok": True, "marked": 0}
+
+    assert stored_task(db_path, first["task_id"])["apns_reason"] == "read_on_mac"
+    assert stored_task(db_path, second["task_id"])["apns_reason"] == "read_on_iphone"
+
+
 def test_push_stores_push_metadata(monkeypatch, tmp_path):
     stub_apns(monkeypatch)
     with make_client(monkeypatch, tmp_path) as client:
@@ -328,6 +402,7 @@ def test_history_is_read_only_public_projection(monkeypatch, tmp_path):
         "source",
         "agent",
         "app",
+        "host_id",
         "orca_terminal_handle",
         "orca_worktree_id",
         "orca_tab_id",
@@ -337,6 +412,7 @@ def test_history_is_read_only_public_projection(monkeypatch, tmp_path):
         "push_environment",
         "apns_status_code",
         "apns_reason",
+        "deferred_release_reason",
         "apns_id",
         "created_at",
         "updated_at",
@@ -735,9 +811,7 @@ def test_initialize_migrates_presence_table_without_last_active_at(tmp_path):
             "host_id TEXT PRIMARY KEY, idle_seconds REAL, screen_locked INTEGER, "
             "active INTEGER, updated_at TEXT)"
         )
-        conn.execute(
-            "INSERT INTO host_presence VALUES ('mac-main', 2.0, 0, 1, '2026-12-23T10:00:00+00:00')"
-        )
+        conn.execute("INSERT INTO host_presence VALUES ('mac-main', 2.0, 0, 1, '2026-12-23T10:00:00+00:00')")
         conn.commit()
     finally:
         conn.close()
@@ -1076,9 +1150,7 @@ def test_away_report_within_debounce_keeps_push_parked_until_sustained(monkeypat
 
         # Inactivity sustained past AWAY_DEBOUNCE_SECONDS (backdate the
         # last-active heartbeat) releases the parked push.
-        last_active_at = (
-            datetime.now(timezone.utc) - timedelta(seconds=main.AWAY_DEBOUNCE_SECONDS + 5)
-        ).isoformat()
+        last_active_at = (datetime.now(timezone.utc) - timedelta(seconds=main.AWAY_DEBOUNCE_SECONDS + 5)).isoformat()
         conn = main.db_conn()
         try:
             conn.execute("UPDATE host_presence SET last_active_at = ?", (last_active_at,))
@@ -1090,9 +1162,9 @@ def test_away_report_within_debounce_keeps_push_parked_until_sustained(monkeypat
 
     assert result == {"delivered": 1, "expired": 0}
     assert len(sent) == 1
-    # stub_apns bypasses send_apns, so the row keeps its parked status; the
-    # delivery itself is proven by the recorded APNs call.
-    assert flushed["push_status"] == "deferred"
+    # stub_apns bypasses send_apns, so the conditional claim remains visible;
+    # the delivery itself is proven by the recorded APNs call.
+    assert flushed["push_status"] == "sending"
 
 
 def test_flush_expires_old_deferred_and_keeps_recent_while_user_active(monkeypatch, tmp_path):

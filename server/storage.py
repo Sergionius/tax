@@ -20,7 +20,7 @@ def _add_missing_columns(conn: sqlite3.Connection, table: str, columns: dict[str
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 
-def initialize(path: str) -> None:
+def initialize(path: str, *, default_host_id: str = "mac-main") -> None:
     db_dir = os.path.dirname(path)
     if db_dir:
         os.makedirs(db_dir, exist_ok=True)
@@ -37,6 +37,7 @@ def initialize(path: str) -> None:
                 source TEXT,
                 agent TEXT,
                 app TEXT,
+                host_id TEXT,
                 orca_terminal_handle TEXT,
                 orca_worktree_id TEXT,
                 orca_tab_id TEXT,
@@ -46,6 +47,7 @@ def initialize(path: str) -> None:
                 push_environment TEXT,
                 apns_status_code INTEGER,
                 apns_reason TEXT,
+                deferred_release_reason TEXT,
                 apns_id TEXT,
                 created_at TEXT,
                 updated_at TEXT
@@ -76,6 +78,7 @@ def initialize(path: str) -> None:
                 "source": "TEXT",
                 "agent": "TEXT",
                 "app": "TEXT",
+                "host_id": "TEXT",
                 "orca_terminal_handle": "TEXT",
                 "orca_worktree_id": "TEXT",
                 "orca_tab_id": "TEXT",
@@ -85,8 +88,13 @@ def initialize(path: str) -> None:
                 "push_environment": "TEXT",
                 "apns_status_code": "INTEGER",
                 "apns_reason": "TEXT",
+                "deferred_release_reason": "TEXT",
                 "apns_id": "TEXT",
             },
+        )
+        conn.execute(
+            "UPDATE tasks SET host_id = ? WHERE host_id IS NULL OR host_id = ''",
+            (default_host_id,),
         )
         _add_missing_columns(conn, "device_tokens", {"preferences": "TEXT"})
         # Existing deployments created host_presence before the away debounce
@@ -151,15 +159,12 @@ def _parse_utc(value: str | None) -> datetime | None:
 def purge_agent_content(conn: sqlite3.Connection) -> int:
     """Replace stored context/logs with empty strings; returns rows changed."""
     cursor = conn.execute(
-        "UPDATE tasks SET context = '', logs = '' "
-        "WHERE IFNULL(context, '') != '' OR IFNULL(logs, '') != ''"
+        "UPDATE tasks SET context = '', logs = '' WHERE IFNULL(context, '') != '' OR IFNULL(logs, '') != ''"
     )
     return cursor.rowcount
 
 
-def delete_expired_tasks(
-    conn: sqlite3.Connection, retention_days: int, *, now: datetime | None = None
-) -> int:
+def delete_expired_tasks(conn: sqlite3.Connection, retention_days: int, *, now: datetime | None = None) -> int:
     """Delete tasks whose created_at (UTC) is strictly older than the retention window.
 
     Device registrations and the physical schema are left untouched. Rows with
@@ -200,9 +205,7 @@ def run_startup_cleanup(
         conn.close()
 
 
-def run_retention_cleanup(
-    path: str, *, retention_days: int, now: datetime | None = None
-) -> int:
+def run_retention_cleanup(path: str, *, retention_days: int, now: datetime | None = None) -> int:
     """Periodic retention cleanup.
 
     Uses a short-lived connection and a single transaction per call so no
