@@ -48,6 +48,52 @@ struct TerminalModelTests {
         #expect(model.snapshotReady)
     }
 
+    @Test func readIsReportedOnlyForVisibleActiveReadyTerminal() async {
+        let repository = FeatureTerminalRepository()
+        let reporter = RecordingTaskReadReporter()
+        let model = TerminalModel(
+            terminalID: "term",
+            repository: repository,
+            hostID: "mac-main",
+            taskReadReporter: reporter
+        )
+        model.pipeline.surface = RecordingSurface()
+        model.pipeline.rendererDidBecomeReady(viewport: viewport)
+        await model.activate(viewport: viewport, retry: true)
+
+        await model.reportReadIfVisible(isVisible: false, isActive: true)
+        await model.reportReadIfVisible(isVisible: true, isActive: false)
+        #expect(await reporter.calls.isEmpty)
+
+        await model.reportReadIfVisible(isVisible: true, isActive: true)
+        #expect(await reporter.calls.count == 1)
+        #expect(await reporter.calls.first?.0 == "mac-main")
+        #expect(await reporter.calls.first?.1 == "term")
+        await model.stop()
+    }
+
+    @Test func readReportingCancellationDoesNotSurviveVisibilityChange() async {
+        let repository = FeatureTerminalRepository()
+        let reporter = BlockingTaskReadReporter()
+        let model = TerminalModel(
+            terminalID: "term",
+            repository: repository,
+            hostID: "mac-main",
+            taskReadReporter: reporter
+        )
+        model.pipeline.surface = RecordingSurface()
+        model.pipeline.rendererDidBecomeReady(viewport: viewport)
+        await model.activate(viewport: viewport, retry: true)
+
+        let task = Task { await model.reportReadIfVisible(isVisible: true, isActive: true) }
+        await reporter.started()
+        model.markNotVisible()
+        task.cancel()
+        await task.value
+        #expect(await reporter.completed == false)
+        await model.stop()
+    }
+
     @Test func inputAndResizePreserveCallbackOrder() async {
         let repository = FeatureTerminalRepository()
         let model = TerminalModel(terminalID: "term", repository: repository)
@@ -70,6 +116,33 @@ private final class RecordingSurface: TerminalRendererSurface {
         completion?()
     }
     func requestFocus() {}
+}
+
+private actor RecordingTaskReadReporter: TaskReadReporting {
+    private(set) var calls: [(String, String)] = []
+
+    func reportRead(hostID: String, terminalID: String) async throws {
+        calls.append((hostID, terminalID))
+    }
+}
+
+private actor BlockingTaskReadReporter: TaskReadReporting {
+    private(set) var completed = false
+    private(set) var didStart = false
+
+    func reportRead(hostID: String, terminalID: String) async throws {
+        didStart = true
+        do {
+            try await Task.sleep(for: .seconds(10))
+            completed = true
+        } catch {
+            throw CancellationError()
+        }
+    }
+
+    func started() async {
+        while !didStart { await Task.yield() }
+    }
 }
 
 private actor FeatureTerminalRepository: TerminalRepository {

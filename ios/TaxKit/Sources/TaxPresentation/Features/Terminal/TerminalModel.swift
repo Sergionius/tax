@@ -12,17 +12,39 @@ public final class TerminalModel {
     public private(set) var snapshotReady = false
     private(set) var viewport: TerminalViewport?
     private let repository: any TerminalRepository
+    private let hostID: String
+    private let taskReadReporter: (any TaskReadReporting)?
     private var subscription: UUID?
+    @ObservationIgnored private var readGeneration: UInt64 = 0
     @ObservationIgnored private var sequence: UInt64 = 0
     @ObservationIgnored private var sendTail: Task<Void, Never>?
 
-    public convenience init(terminalID: String, repository: any TerminalRepository) {
-        self.init(terminalID: terminalID, repository: repository, pipeline: TerminalRenderPipeline())
+    public convenience init(
+        terminalID: String,
+        repository: any TerminalRepository,
+        hostID: String = "",
+        taskReadReporter: (any TaskReadReporting)? = nil
+    ) {
+        self.init(
+            terminalID: terminalID,
+            repository: repository,
+            hostID: hostID,
+            taskReadReporter: taskReadReporter,
+            pipeline: TerminalRenderPipeline()
+        )
     }
 
-    package init(terminalID: String, repository: any TerminalRepository, pipeline: TerminalRenderPipeline) {
+    package init(
+        terminalID: String,
+        repository: any TerminalRepository,
+        hostID: String = "",
+        taskReadReporter: (any TaskReadReporting)? = nil,
+        pipeline: TerminalRenderPipeline
+    ) {
         self.terminalID = terminalID
         self.repository = repository
+        self.hostID = hostID
+        self.taskReadReporter = taskReadReporter
         self.pipeline = pipeline
         pipeline.onInput = { [weak self] data in self?.enqueue(.input(data)) }
         pipeline.onViewportReady = { [weak self] viewport in self?.viewport = viewport }
@@ -87,6 +109,25 @@ public final class TerminalModel {
         guard subscription != nil else { return }
         invalidate()
         await repository.stopObserving()
+    }
+
+    public func reportReadIfVisible(isVisible: Bool, isActive: Bool) async {
+        readGeneration &+= 1
+        let generation = readGeneration
+        guard isVisible, isActive, snapshotReady, !Task.isCancelled,
+              let taskReadReporter, !hostID.isEmpty else { return }
+        do {
+            try await taskReadReporter.reportRead(hostID: hostID, terminalID: terminalID)
+        } catch is CancellationError {
+            return
+        } catch {
+            // Read reporting is best effort and must not affect terminal viewing.
+        }
+        guard !Task.isCancelled, generation == readGeneration else { return }
+    }
+
+    public func markNotVisible() {
+        readGeneration &+= 1
     }
 
     private func invalidate() {

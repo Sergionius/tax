@@ -65,15 +65,16 @@
 - Modify: `ios/TaxKit/Sources/TaxPresentation/Features/Terminal/TerminalView.swift`
 - Modify: `ios/TaxKit/Sources/TaxPresentation/Features/FeatureFactory.swift`
 - Modify: `ios/tax/tax/App/AppContainer.swift`
+- Modify: `ios/tax/tax/App/AppEnvironment.swift`
 - Create: `ios/TaxKit/Tests/TaxInfrastructureTests/TaskReadServiceTests.swift`
 - Modify: `ios/TaxKit/Tests/TaxPresentationTests/TerminalModelTests.swift`
 - Modify: `ios/tax/taxTests/AppContainerTests.swift`
 
-- [ ] Добавить узкий Domain-контракт отметки прочтения и реализовать его отдельным Infrastructure HTTP-сервисом: Bearer-авторизация, проверка ответа, инъекция существующего `HTTPTransport`. Второй WebSocket/relay-сеанс не создавать.
-- [ ] Создать сервис из актуальной сохранённой конфигурации в `AppContainer`, передать через `FeatureFactory` в `TerminalModel`; при отсутствии применённой конфигурации запрос не выполнять.
-- [ ] Отправлять отметку с точными `terminal.id` и `hostID`, только когда экран терминала видим, приложение активно и `snapshotReady == true`. Открытие списка воркспейсов, загрузка терминала, ошибка подписки или фоновое открытие не считаются прочтением.
-- [ ] При возврате к видимому терминалу из background повторять идемпотентный запрос; учитывать отмену экранной задачи и смену конфигурации после `await`. Не выполнять реальный запрос в mock/screenshot-режиме.
-- [ ] Проверить HTTP-кодирование и ошибки тестами Infrastructure, условия отправки — тестами модели, инъекцию зависимости — тестами `AppContainer`.
+- [x] Добавить узкий Domain-контракт отметки прочтения и реализовать его отдельным Infrastructure HTTP-сервисом: Bearer-авторизация, проверка ответа, инъекция существующего `HTTPTransport`. Второй WebSocket/relay-сеанс не создавать.
+- [x] Создать сервис из актуальной сохранённой конфигурации в `AppContainer`, передать через `FeatureFactory` в `TerminalModel`; при отсутствии применённой конфигурации запрос не выполнять.
+- [x] Отправлять отметку с точными `terminal.id` и `hostID`, только когда экран терминала видим, приложение активно и `snapshotReady == true`. Открытие списка воркспейсов, загрузка терминала, ошибка подписки или фоновое открытие не считаются прочтением.
+- [x] При возврате к видимому терминалу из background повторять идемпотентный запрос; учитывать отмену экранной задачи и смену конфигурации после `await`. Не выполнять реальный запрос в mock/screenshot-режиме.
+- [x] Проверить HTTP-кодирование и ошибки тестами Infrastructure, условия отправки — тестами модели, инъекцию зависимости — тестами `AppContainer`.
 
 ## Validation
 
@@ -90,6 +91,10 @@
 - Pi сохраняет успешно созданные задачи в памяти процесса с `host_id` и `orca_terminal_handle`; `before_agent_start` асинхронно вызывает `POST /task/{task_id}/read` без тела запроса.
 - Если `before_agent_start` приходит до ответа `/push`, read-намерение сохраняется только для совпадающего текущего терминала и выполняется сразу после получения `task_id`; запуск следующего агента не ожидает сетевой отметки.
 - Проверка Task 2: `npm test` — 31 тест прошёл.
+- Для запрета реальных read-запросов в существующем mock-режиме добавлена передача флага mock transport в `AppContainer`; это необходимая локальная зависимость экранной инъекции, не создающая новый сетевой канал.
+- Task 3: `xcodebuild` сборка приложения и все 4 цели TaxKit прошли на доступном симуляторе `iPhone 18 Pro` (iOS 27.0); ручная проверка на реальном iPhone и APNs не выполнялась.
+- `swift test --package-path ios/TaxKit` не применим в окружении: SwiftPM выбирает macOS 12 и падает на уже существующем использовании `Duration` в `RemoteSession.swift`; iOS `xcodebuild` проверки прошли.
+- Первый запуск TaxKit-тестов был исправлен в тестовом fixture: для read-state тестов не был подключён renderer surface, поэтому `snapshotReady` оставался false.
 
 ## Acceptance Criteria
 
