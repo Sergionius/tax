@@ -261,6 +261,17 @@ async function postPush(endpoint: string, payload: Record<string, string>, apiKe
   return result.task_id;
 }
 
+async function markTaskRead(endpoint: string, apiKey: string): Promise<void> {
+  const response = await fetchWithTimeout(endpoint, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${apiKey}` },
+  }, REQUEST_TIMEOUT_MS);
+  if (!response.ok) {
+    const responseText = await response.text();
+    throw new Error(`HTTP ${response.status}${responseText ? `: ${responseText.slice(0, 500)}` : ""}`);
+  }
+}
+
 function log(
   ctx: { hasUI?: boolean; ui?: { notify?: (message: string, level?: "info" | "warning" | "error") => void } },
   message: string,
@@ -285,14 +296,57 @@ function logQuietly(ctx: { hasUI?: boolean }, message: string, level: "info" | "
 }
 
 export default function (pi: ExtensionAPI) {
+  type TerminalIdentity = { hostId: string; terminalHandle: string };
+  type SentTask = TerminalIdentity & { taskId: string };
+
   let currentPrompt = "";
   let lastAssistantFromEvent: { id?: string; message: AnyMessage } | undefined;
   let lastSentKey: string | undefined;
   let inFlightKey: string | undefined;
+  let inFlightIdentity: TerminalIdentity | undefined;
+  const sentTasks: SentTask[] = [];
+  const readRequested = new Set<string>();
 
-  pi.on("before_agent_start", async (event) => {
+  const getTerminalIdentity = (): TerminalIdentity => ({
+    hostId: process.env.TAX_HOST_ID?.trim() || "mac-main",
+    terminalHandle: process.env.ORCA_TERMINAL_HANDLE?.trim() || "",
+  });
+  const identityKey = (identity: TerminalIdentity) => `${identity.hostId}\u0000${identity.terminalHandle}`;
+
+  const markTasksRead = (ctx: { hasUI?: boolean }, identity: TerminalIdentity) => {
+    if (!identity.terminalHandle) return;
+    const apiKey = process.env.TAX_API_KEY?.trim();
+    const server = process.env.TAX_SERVER?.trim() || "";
+    if (!apiKey || !server) return;
+
+    const tasks = sentTasks.filter(
+      (task) => task.hostId === identity.hostId && task.terminalHandle === identity.terminalHandle,
+    );
+    for (const task of tasks) {
+      const index = sentTasks.indexOf(task);
+      if (index >= 0) sentTasks.splice(index, 1);
+      void (async () => {
+        try {
+          await markTaskRead(`${server.replace(/\/+$/, "")}/task/${encodeURIComponent(task.taskId)}/read`, apiKey);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          logQuietly(ctx, `Failed to mark push as read: ${message}`, "warning");
+        }
+      })();
+    }
+  };
+
+  const requestRead = (ctx: { hasUI?: boolean }, identity: TerminalIdentity) => {
+    markTasksRead(ctx, identity);
+    if (inFlightIdentity && identityKey(inFlightIdentity) === identityKey(identity)) {
+      readRequested.add(identityKey(identity));
+    }
+  };
+
+  pi.on("before_agent_start", async (event, ctx) => {
     currentPrompt = typeof event.prompt === "string" ? event.prompt : contentToText(event.prompt);
     lastAssistantFromEvent = undefined;
+    requestRead(ctx, getTerminalIdentity());
   });
 
   pi.on("message_end", async (event) => {
@@ -315,7 +369,8 @@ export default function (pi: ExtensionAPI) {
       }
       const endpoint = `${server.replace(/\/+$/, "")}/push`;
 
-      const orcaTerminalHandle = process.env.ORCA_TERMINAL_HANDLE?.trim() || "";
+      const terminalIdentity = getTerminalIdentity();
+      const orcaTerminalHandle = terminalIdentity.terminalHandle;
       if (!orcaTerminalHandle) {
         log(ctx, "ORCA_TERMINAL_HANDLE is not set; skip push notification", "warning");
         return;
@@ -325,6 +380,7 @@ export default function (pi: ExtensionAPI) {
       const result = analyzeTurn(entries, lastAssistantFromEvent, currentPrompt);
       if (result.key === lastSentKey || result.key === inFlightKey) return;
       inFlightKey = result.key;
+      inFlightIdentity = terminalIdentity;
 
       const metadata = {
         source: "pi-extension",
@@ -347,7 +403,7 @@ export default function (pi: ExtensionAPI) {
         sessionFile ? `Session: ${sessionFile}` : "",
       ].filter(Boolean).join("\n");
       try {
-        await postPush(endpoint, {
+        const taskId = await postPush(endpoint, {
           title: result.title,
           body: result.body,
           context: truncatePayloadText(context, CONTEXT_MAX_LENGTH),
@@ -355,8 +411,16 @@ export default function (pi: ExtensionAPI) {
           ...metadata,
         }, apiKey);
         lastSentKey = result.key;
+        const task = { taskId, hostId: terminalIdentity.hostId, terminalHandle: terminalIdentity.terminalHandle };
+        sentTasks.push(task);
+        const taskIdentityKey = identityKey(terminalIdentity);
+        if (readRequested.delete(taskIdentityKey)) markTasksRead(ctx, terminalIdentity);
       } finally {
-        if (inFlightKey === result.key) inFlightKey = undefined;
+        if (inFlightKey === result.key) {
+          inFlightKey = undefined;
+          inFlightIdentity = undefined;
+          if (!lastSentKey || lastSentKey !== result.key) readRequested.delete(identityKey(terminalIdentity));
+        }
       }
       logQuietly(ctx, "Push sent");
     } catch (error) {
