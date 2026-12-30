@@ -29,7 +29,7 @@ type FetchCall = { url: string; init: RequestInit };
 
 type FetchMock = {
   calls: FetchCall[];
-  setResponder(responder: (url: string, init: RequestInit) => Response): void;
+  setResponder(responder: (url: string, init: RequestInit) => Response | Promise<Response>): void;
   restore(): void;
 };
 
@@ -77,7 +77,7 @@ function captureConsole() {
   return { logs, warns };
 }
 
-function installFetchMock(responder: (url: string, init: RequestInit) => Response): FetchMock {
+function installFetchMock(responder: (url: string, init: RequestInit) => Response | Promise<Response>): FetchMock {
   const calls: FetchCall[] = [];
   const state = { responder };
   const original = globalThis.fetch;
@@ -240,6 +240,113 @@ test("sends exactly one completion POST /push with the expected metadata", async
   assert.equal(body.logs, "Fixed by removing the sleep");
   assert.ok(output.logs.includes("[tax-push] Push sent"));
   assert.deepEqual(output.warns, []);
+});
+
+test("marks the previous task read on the next request without sending session data", async () => {
+  enableSuccessEnv();
+  process.env.TAX_HOST_ID = "host-x";
+  fetchMock = installFetchMock((url) => {
+    assert.equal(url === "http://backend.test/push" || url === "http://backend.test/task/task-abc/read", true);
+    return jsonResponse({ task_id: "task-abc" });
+  });
+  const harness = registerTestExtension(COMPLETION_ENTRIES);
+
+  await harness.settled();
+  await harness.emit("before_agent_start", { prompt: "Next request contains secrets" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(fetchMock.calls.length, 2);
+  const readCall = fetchMock.calls[1];
+  assert.equal(readCall.url, "http://backend.test/task/task-abc/read");
+  assert.equal(readCall.init.method, "POST");
+  assert.deepEqual(readCall.init.headers, { "Authorization": "Bearer key-123" });
+  assert.equal(readCall.init.body, undefined);
+});
+
+test("completes a pending read after the push response arrives", async () => {
+  enableSuccessEnv();
+  let resolvePush!: (response: Response) => void;
+  fetchMock = installFetchMock((url) => {
+    if (url.endsWith("/push")) return new Promise<Response>((resolve) => { resolvePush = resolve; });
+    return jsonResponse({});
+  });
+  const harness = registerTestExtension(COMPLETION_ENTRIES);
+
+  const settled = harness.settled();
+  await harness.emit("before_agent_start", { prompt: "Continue" });
+  assert.equal(fetchMock.calls.length, 1);
+  resolvePush(jsonResponse({ task_id: "late-task" }));
+  await settled;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(fetchMock.calls.map((call) => call.url), [
+    "http://backend.test/push",
+    "http://backend.test/task/late-task/read",
+  ]);
+});
+
+test("does not duplicate a read for repeated request events", async () => {
+  enableSuccessEnv();
+  fetchMock = installFetchMock(() => jsonResponse({ task_id: "task-abc" }));
+  const harness = registerTestExtension(COMPLETION_ENTRIES);
+
+  await harness.settled();
+  await harness.emit("before_agent_start", { prompt: "Next" });
+  await harness.emit("before_agent_start", { prompt: "Repeated next" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(fetchMock.calls.length, 2);
+});
+
+test("does not mark a task read when push has no task id", async () => {
+  enableSuccessEnv();
+  fetchMock = installFetchMock(() => jsonResponse({}));
+  const harness = registerTestExtension(COMPLETION_ENTRIES);
+
+  await harness.settled();
+  await harness.emit("before_agent_start", { prompt: "Next" });
+
+  assert.equal(fetchMock.calls.length, 1);
+});
+
+test("keeps read state isolated between terminals", async () => {
+  enableSuccessEnv();
+  process.env.TAX_HOST_ID = "host-x";
+  process.env.ORCA_TERMINAL_HANDLE = "term-1";
+  fetchMock = installFetchMock(() => jsonResponse({ task_id: "task-abc" }));
+  const harness = registerTestExtension(COMPLETION_ENTRIES);
+
+  await harness.settled();
+  process.env.ORCA_TERMINAL_HANDLE = "term-2";
+  await harness.emit("before_agent_start", { prompt: "Other terminal" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fetchMock.calls.length, 1);
+
+  process.env.ORCA_TERMINAL_HANDLE = "term-1";
+  await harness.emit("before_agent_start", { prompt: "Original terminal" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fetchMock.calls[1].url, "http://backend.test/task/task-abc/read");
+});
+
+test("handles a read network failure best-effort", async () => {
+  enableSuccessEnv();
+  process.env.TAX_PUSH_DEBUG = "1";
+  const output = captureConsole();
+  let push = true;
+  fetchMock = installFetchMock(() => {
+    if (push) {
+      push = false;
+      return jsonResponse({ task_id: "task-abc" });
+    }
+    throw new Error("network down");
+  });
+  const harness = registerTestExtension(COMPLETION_ENTRIES);
+
+  await harness.settled();
+  await harness.emit("before_agent_start", { prompt: "Next" });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.ok(output.warns.some((line) => line.includes("Failed to mark push as read: network down")));
 });
 
 test("applies metadata defaults when routing variables are unset", async () => {

@@ -5,15 +5,23 @@ import TaxTerminal
 public struct TerminalView: View {
     let terminal: RemoteTerminal
     @Environment(\.featureFactory) private var factory
+    @Environment(\.scenePhase) private var scenePhase
     @State private var model: TerminalModel
     @State private var retry = 0
     @State private var didRequestScreenshotKeyboard = false
+    @State private var isVisible = false
     private let isScreenshotMode: Bool
 
     private struct Activation: Equatable {
         let onlineID: UUID?
         let measured: Bool
         let retry: Int
+    }
+
+    private struct ReadTrigger: Equatable {
+        let visible: Bool
+        let active: Bool
+        let snapshotReady: Bool
     }
 
     public init(terminal: RemoteTerminal, model: TerminalModel, isScreenshotMode: Bool = false) {
@@ -54,6 +62,22 @@ public struct TerminalView: View {
             }
             .task(id: activation) {
                 await model.run(onlineID: activation.onlineID, retry: activation.retry > 0)
+            }
+            .onAppear { isVisible = true }
+            .onDisappear {
+                isVisible = false
+                model.markNotVisible()
+            }
+            .task(id: ReadTrigger(
+                visible: isVisible,
+                active: scenePhase == .active,
+                snapshotReady: model.snapshotReady
+            )) {
+                guard !isScreenshotMode else { return }
+                await model.reportReadIfVisible(
+                    isVisible: isVisible,
+                    isActive: scenePhase == .active
+                )
             }
             .task(id: model.snapshotReady) {
                 guard model.snapshotReady, isScreenshotMode, !didRequestScreenshotKeyboard else { return }

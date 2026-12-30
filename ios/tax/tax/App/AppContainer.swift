@@ -17,6 +17,7 @@ final class AppContainer {
     let appLifecycle: AppLifecycle
     private let requestPushAuthorization: @MainActor @Sendable () async throws -> Bool
     private let isScreenshotMode: Bool
+    private let isMockMode: Bool
     var featureFactory: FeatureFactory {
         FeatureFactory(
             makeWorkspaceListModel: makeWorkspaceListModel,
@@ -41,12 +42,14 @@ final class AppContainer {
         fileRepository: (any FileRepository)? = nil,
         terminalRepository: (any TerminalRepository)? = nil,
         requestPushAuthorization: @escaping @MainActor @Sendable () async throws -> Bool = { false },
-        isScreenshotMode: Bool = false
+        isScreenshotMode: Bool = false,
+        isMockMode: Bool = false
     ) {
         self.settings = settings
         self.session = session
         self.requestPushAuthorization = requestPushAuthorization
         self.isScreenshotMode = isScreenshotMode
+        self.isMockMode = isMockMode
         let remoteWorkspaces = RemoteWorkspaceRepository(session: session)
         self.workspaceRepository = workspaceRepository ?? remoteWorkspaces
         self.quickCommandRepository = quickCommandRepository ?? RemoteQuickCommandRepository(session: session)
@@ -70,7 +73,18 @@ final class AppContainer {
     }
 
     func makeTerminalModel(terminalID: String) -> TerminalModel {
-        TerminalModel(terminalID: terminalID, repository: terminalRepository)
+        let reporter: (any TaskReadReporting)? =
+            !isMockMode && !isScreenshotMode
+                ? settings.remoteConfiguration.map {
+                    TaskReadService(baseURL: $0.serverURL, apiKey: $0.apiKey)
+                }
+                : nil
+        return TerminalModel(
+            terminalID: terminalID,
+            repository: terminalRepository,
+            hostID: settings.remoteConfiguration?.hostID ?? "",
+            taskReadReporter: reporter
+        )
     }
 
     func makeFileBrowserModel(workspaceID: String, path: String = "") -> FileBrowserModel {

@@ -96,7 +96,8 @@ enum AppEnvironment {
                 fileRepository: repositories,
                 terminalRepository: repositories,
                 requestPushAuthorization: { isUITesting ? false : try await requestPushAuthorizationAndRegister() },
-                isScreenshotMode: isScreenshotMode
+                isScreenshotMode: isScreenshotMode,
+                isMockMode: usesMockTransport
             )
             #else
             return AppContainer(settings: settings)
@@ -105,7 +106,8 @@ enum AppEnvironment {
         return AppContainer(
             settings: settings,
             requestPushAuthorization: { isUITesting ? false : try await requestPushAuthorizationAndRegister() },
-            isScreenshotMode: isScreenshotMode
+            isScreenshotMode: isScreenshotMode,
+            isMockMode: usesMockTransport
         )
     }
 

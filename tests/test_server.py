@@ -131,12 +131,30 @@ def test_migrates_existing_database(monkeypatch, tmp_path):
     # legacy context/logs are purged while every other legacy value survives.
     assert {key: stored[key] for key in legacy_row} == {**legacy_row, "context": "", "logs": ""}
     assert stored["push_status"] is None
-    assert {"source", "agent", "app", "orca_terminal_handle", "orca_worktree_id", "orca_tab_id", "orca_pane_key"} <= task_columns
-    assert {"push_status", "push_attempted_at", "push_environment", "apns_status_code", "apns_reason", "apns_id"} <= task_columns
+    assert {
+        "source",
+        "agent",
+        "app",
+        "host_id",
+        "orca_terminal_handle",
+        "orca_worktree_id",
+        "orca_tab_id",
+        "orca_pane_key",
+    } <= task_columns
+    assert {
+        "push_status",
+        "push_attempted_at",
+        "push_environment",
+        "apns_status_code",
+        "apns_reason",
+        "deferred_release_reason",
+        "apns_id",
+    } <= task_columns
     assert "preferences" in token_columns
     # New pushes work on the migrated database without touching legacy columns.
     assert new_task["status"] is None
     assert new_task["reply"] is None
+    assert new_task["host_id"] == main.DEFAULT_REMOTE_HOST_ID
 
 
 def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monkeypatch, tmp_path):
@@ -159,6 +177,7 @@ def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monke
         "source",
         "agent",
         "app",
+        "host_id",
         "orca_terminal_handle",
         "orca_worktree_id",
         "orca_tab_id",
@@ -168,6 +187,7 @@ def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monke
         "push_environment",
         "apns_status_code",
         "apns_reason",
+        "deferred_release_reason",
         "apns_id",
         "created_at",
         "updated_at",
@@ -176,13 +196,13 @@ def test_repeated_initialization_keeps_fresh_schema_without_legacy_columns(monke
 
 def test_openapi_exposes_exact_operation_set():
     operations = {
-        f"{method.upper()} {path}"
-        for path, methods in main.app.openapi()["paths"].items()
-        for method in methods
+        f"{method.upper()} {path}" for path, methods in main.app.openapi()["paths"].items() for method in methods
     }
     assert operations == {
         "POST /push",
         "POST /host-activity",
+        "POST /task/{task_id}/read",
+        "POST /tasks/read",
         "GET /task/{task_id}",
         "GET /tasks",
         "GET /health",
@@ -285,6 +305,60 @@ def test_push_without_registered_device_is_stored_and_skipped(monkeypatch, tmp_p
     assert sent == []
 
 
+def test_read_operations_are_precise_and_idempotent(monkeypatch, tmp_path):
+    stub_apns(monkeypatch, sent=[])
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        active = client.post("/host-activity", headers=AUTH, json={"host_id": "host-a", "idle_seconds": 1}).json()
+        assert active["active"] is True
+        first = client.post(
+            "/push",
+            headers=AUTH,
+            json={
+                "device_token": "token",
+                "title": "a",
+                "body": "a",
+                "app": "tax",
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-a",
+            },
+        ).json()
+        second = client.post(
+            "/push",
+            headers=AUTH,
+            json={
+                "device_token": "token",
+                "title": "b",
+                "body": "b",
+                "app": "tax",
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-b",
+            },
+        ).json()
+        assert client.post(f"/task/{first['task_id']}/read", headers=AUTH).json() == {"ok": True, "marked": True}
+        assert client.post(f"/task/{first['task_id']}/read", headers=AUTH).json() == {"ok": True, "marked": False}
+        assert client.post(
+            "/tasks/read",
+            headers=AUTH,
+            json={
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-b",
+            },
+        ).json() == {"ok": True, "marked": 1}
+        assert client.post(
+            "/tasks/read",
+            headers=AUTH,
+            json={
+                "host_id": "host-a",
+                "orca_terminal_handle": "term-b",
+            },
+        ).json() == {"ok": True, "marked": 0}
+
+    assert stored_task(db_path, first["task_id"])["apns_reason"] == "read_on_mac"
+    assert stored_task(db_path, second["task_id"])["apns_reason"] == "read_on_iphone"
+
+
 def test_push_stores_push_metadata(monkeypatch, tmp_path):
     stub_apns(monkeypatch)
     with make_client(monkeypatch, tmp_path) as client:
@@ -328,6 +402,7 @@ def test_history_is_read_only_public_projection(monkeypatch, tmp_path):
         "source",
         "agent",
         "app",
+        "host_id",
         "orca_terminal_handle",
         "orca_worktree_id",
         "orca_tab_id",
@@ -337,6 +412,7 @@ def test_history_is_read_only_public_projection(monkeypatch, tmp_path):
         "push_environment",
         "apns_status_code",
         "apns_reason",
+        "deferred_release_reason",
         "apns_id",
         "created_at",
         "updated_at",
@@ -712,6 +788,7 @@ def test_initialize_creates_host_presence_table(tmp_path):
         "screen_locked",
         "active",
         "updated_at",
+        "last_active_at",
     ]
     # Repeated initialization must tolerate the existing table.
     storage.initialize(db_path)
@@ -721,7 +798,33 @@ def test_initialize_creates_host_presence_table(tmp_path):
         "screen_locked",
         "active",
         "updated_at",
+        "last_active_at",
     ]
+
+
+def test_initialize_migrates_presence_table_without_last_active_at(tmp_path):
+    db_path = tmp_path / "presence-legacy.db"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE host_presence ("
+            "host_id TEXT PRIMARY KEY, idle_seconds REAL, screen_locked INTEGER, "
+            "active INTEGER, updated_at TEXT)"
+        )
+        conn.execute("INSERT INTO host_presence VALUES ('mac-main', 2.0, 0, 1, '2026-12-23T10:00:00+00:00')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    storage.initialize(db_path)
+
+    assert table_columns(db_path, "host_presence")[-1] == "last_active_at"
+    conn = storage.connect(db_path)
+    try:
+        row = conn.execute("SELECT * FROM host_presence WHERE host_id = 'mac-main'").fetchone()
+    finally:
+        conn.close()
+    assert row["last_active_at"] is None
 
 
 def test_upsert_host_presence_overwrites_row(tmp_path):
@@ -743,6 +846,7 @@ def test_upsert_host_presence_overwrites_row(tmp_path):
         assert row["screen_locked"] == 0
         assert row["active"] == 1
         assert row["updated_at"] == "2026-12-23T10:00:00+00:00"
+        assert row["last_active_at"] == "2026-12-23T10:00:00+00:00"
 
         # Second upsert on the same host overwrites every column instead of adding a row.
         storage.upsert_host_presence(
@@ -761,6 +865,9 @@ def test_upsert_host_presence_overwrites_row(tmp_path):
         assert row["screen_locked"] == 1
         assert row["active"] == 0
         assert row["updated_at"] == "2026-12-23T10:01:00+00:00"
+        # An inactive report keeps the timestamp of the last active heartbeat
+        # so the away debounce can measure how long the user has been away.
+        assert row["last_active_at"] == "2026-12-23T10:00:00+00:00"
     finally:
         conn.close()
 
@@ -775,8 +882,15 @@ def test_get_host_presence_missing_row_returns_none(tmp_path):
         conn.close()
 
 
-def set_host_presence(db_path: Path, *, active: bool, age_seconds: float = 0.0, host_id: str = "mac-main") -> None:
-    """Seed one host_presence row with a controllable heartbeat age."""
+def set_host_presence(
+    db_path: Path,
+    *,
+    active: bool,
+    age_seconds: float = 0.0,
+    last_active_age_seconds: float | None = None,
+    host_id: str = "mac-main",
+) -> None:
+    """Seed one host_presence row with controllable heartbeat ages."""
     updated_at = (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).isoformat()
     conn = storage.connect(db_path)
     try:
@@ -788,6 +902,9 @@ def set_host_presence(db_path: Path, *, active: bool, age_seconds: float = 0.0, 
             active=active,
             updated_at=updated_at,
         )
+        if last_active_age_seconds is not None:
+            last_active_at = (datetime.now(timezone.utc) - timedelta(seconds=last_active_age_seconds)).isoformat()
+            conn.execute("UPDATE host_presence SET last_active_at = ? WHERE host_id = ?", (last_active_at, host_id))
         conn.commit()
     finally:
         conn.close()
@@ -797,15 +914,25 @@ def test_resolve_presence_settings_defaults_and_overrides(monkeypatch):
     monkeypatch.delenv("TAX_PRESENCE_IDLE_THRESHOLD", raising=False)
     monkeypatch.delenv("TAX_PRESENCE_TTL_SECONDS", raising=False)
     monkeypatch.delenv("TAX_DEFERRED_MAX_AGE_SECONDS", raising=False)
-    assert main.resolve_presence_settings() == (90.0, 120.0, 300.0)
+    monkeypatch.delenv("TAX_AWAY_DEBOUNCE_SECONDS", raising=False)
+    assert main.resolve_presence_settings() == (90.0, 120.0, 300.0, 60.0)
     assert main.DEFERRED_SCAN_INTERVAL_SECONDS == 15
     monkeypatch.setenv("TAX_PRESENCE_IDLE_THRESHOLD", "45")
     monkeypatch.setenv("TAX_PRESENCE_TTL_SECONDS", "60")
     monkeypatch.setenv("TAX_DEFERRED_MAX_AGE_SECONDS", "30")
-    assert main.resolve_presence_settings() == (45.0, 60.0, 30.0)
+    monkeypatch.setenv("TAX_AWAY_DEBOUNCE_SECONDS", "10")
+    assert main.resolve_presence_settings() == (45.0, 60.0, 30.0, 10.0)
 
 
-@pytest.mark.parametrize("name", ["TAX_PRESENCE_IDLE_THRESHOLD", "TAX_PRESENCE_TTL_SECONDS", "TAX_DEFERRED_MAX_AGE_SECONDS"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "TAX_PRESENCE_IDLE_THRESHOLD",
+        "TAX_PRESENCE_TTL_SECONDS",
+        "TAX_DEFERRED_MAX_AGE_SECONDS",
+        "TAX_AWAY_DEBOUNCE_SECONDS",
+    ],
+)
 @pytest.mark.parametrize("value", ["abc", "0", "-5", "2.5s"])
 def test_invalid_presence_settings_rejected_at_startup(monkeypatch, tmp_path, name, value):
     make_client(monkeypatch, tmp_path, env={name: value})
@@ -835,6 +962,41 @@ def test_presence_is_active_requires_fresh_active_heartbeat(monkeypatch, tmp_pat
     finally:
         conn.close()
     assert main.presence_is_active("mac-main") is False
+
+
+def test_user_has_left_requires_sustained_inactivity(monkeypatch, tmp_path):
+    db_path = tmp_path / "presence.db"
+    storage.initialize(db_path)
+    monkeypatch.setattr(main, "DB_PATH", str(db_path))
+    monkeypatch.setattr(main, "AWAY_DEBOUNCE_SECONDS", 60.0)
+
+    # No heartbeat at all: the immediate-delivery fallback applies.
+    assert main.user_has_left("mac-main") is True
+    # A fresh active heartbeat keeps the user at the Mac.
+    set_host_presence(db_path, active=True, age_seconds=10)
+    assert main.user_has_left("mac-main") is False
+    # A single inactive report inside the debounce window is not enough.
+    set_host_presence(db_path, active=False, age_seconds=10, last_active_age_seconds=30)
+    assert main.user_has_left("mac-main") is False
+    # Once inactivity is sustained past the debounce window, the user has left.
+    set_host_presence(db_path, active=False, age_seconds=10, last_active_age_seconds=90)
+    assert main.user_has_left("mac-main") is True
+    # Inactivity without any known last-active heartbeat: nothing to debounce.
+    set_host_presence(db_path, active=False, age_seconds=10)
+    assert main.user_has_left("mac-main") is True
+    # Stale presence restores the immediate-delivery fallback even when active.
+    set_host_presence(db_path, active=True, age_seconds=main.PRESENCE_TTL_SECONDS + 5)
+    assert main.user_has_left("mac-main") is True
+
+    # An unparseable heartbeat or last-active timestamp is treated as stale.
+    set_host_presence(db_path, active=False, age_seconds=10, last_active_age_seconds=90)
+    conn = storage.connect(db_path)
+    try:
+        conn.execute("UPDATE host_presence SET last_active_at = 'not-a-timestamp'")
+        conn.commit()
+    finally:
+        conn.close()
+    assert main.user_has_left("mac-main") is True
 
 
 def test_host_activity_stores_presence_snapshot(monkeypatch, tmp_path):
@@ -932,6 +1094,9 @@ def test_host_activity_report_then_flush_delivers_deferred_push(monkeypatch, tmp
 
     monkeypatch.setattr(main.apns, "send", fake_apns_send)
     with make_client(monkeypatch, tmp_path) as client:
+        # Zero debounce: a single inactive heartbeat is enough; the lifespan has
+        # already resolved the module global, so override it after startup.
+        monkeypatch.setattr(main, "AWAY_DEBOUNCE_SECONDS", 0.0)
         register(client, "token", "all")
         assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": 5.0}).json() == {
             "ok": True,
@@ -957,6 +1122,49 @@ def test_host_activity_report_then_flush_delivers_deferred_push(monkeypatch, tmp
     assert stored["push_attempted_at"] is not None
     assert stored["apns_id"] == "flush-apns-1"
     assert stored["push_environment"] == "sandbox"
+
+
+def test_away_report_within_debounce_keeps_push_parked_until_sustained(monkeypatch, tmp_path):
+    sent = []
+    stub_apns(monkeypatch, sent)
+    db_path = tmp_path / "tax.db"
+    with make_client(monkeypatch, tmp_path) as client:
+        register(client, "token", "all")
+        assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": 5.0}).json() == {
+            "ok": True,
+            "active": True,
+        }
+        created = push(client, "token").json()
+        assert created["push_deferred"] is True
+        # The user paused reading: one inactive heartbeat crosses the idle
+        # threshold, but the debounce window has not elapsed yet.
+        assert client.post("/host-activity", headers=AUTH, json={"idle_seconds": 180.0}).json() == {
+            "ok": True,
+            "active": False,
+        }
+        result = asyncio.run(main.flush_due_deferred_tasks())
+        parked = stored_task(db_path, created["task_id"])
+        assert result == {"delivered": 0, "expired": 0}
+        assert parked["push_status"] == "deferred"
+        assert sent == []
+
+        # Inactivity sustained past AWAY_DEBOUNCE_SECONDS (backdate the
+        # last-active heartbeat) releases the parked push.
+        last_active_at = (datetime.now(timezone.utc) - timedelta(seconds=main.AWAY_DEBOUNCE_SECONDS + 5)).isoformat()
+        conn = main.db_conn()
+        try:
+            conn.execute("UPDATE host_presence SET last_active_at = ?", (last_active_at,))
+            conn.commit()
+        finally:
+            conn.close()
+        result = asyncio.run(main.flush_due_deferred_tasks())
+        flushed = stored_task(db_path, created["task_id"])
+
+    assert result == {"delivered": 1, "expired": 0}
+    assert len(sent) == 1
+    # stub_apns bypasses send_apns, so the conditional claim remains visible;
+    # the delivery itself is proven by the recorded APNs call.
+    assert flushed["push_status"] == "sending"
 
 
 def test_flush_expires_old_deferred_and_keeps_recent_while_user_active(monkeypatch, tmp_path):

@@ -23,6 +23,8 @@ final class AppContainerTests: XCTestCase {
 
         XCTAssertTrue(container.makeSettingsModel() === settings)
         XCTAssertTrue(container.makeWorkspaceListModel() !== container.makeWorkspaceListModel())
+        let terminalModel = container.featureFactory.makeTerminalModel("terminal")
+        XCTAssertEqual(terminalModel.terminalID, "terminal")
     }
 }
 

@@ -36,18 +36,21 @@ TASK_RETENTION_INTERVAL_SECONDS = 3600
 DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS = 90.0
 DEFAULT_PRESENCE_TTL_SECONDS = 120.0
 DEFAULT_DEFERRED_MAX_AGE_SECONDS = 300.0
+DEFAULT_AWAY_DEBOUNCE_SECONDS = 60.0
 DEFERRED_SCAN_INTERVAL_SECONDS = 15
 # Resolved from TAX_PRESENCE_* / TAX_DEFERRED_* env by resolve_presence_settings()
 # at startup; tests may override these module attributes directly.
 PRESENCE_IDLE_THRESHOLD_SECONDS = DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS
 PRESENCE_TTL_SECONDS = DEFAULT_PRESENCE_TTL_SECONDS
 DEFERRED_MAX_AGE_SECONDS = DEFAULT_DEFERRED_MAX_AGE_SECONDS
+AWAY_DEBOUNCE_SECONDS = DEFAULT_AWAY_DEBOUNCE_SECONDS
 
 # Public history projection for GET task/tasks: hides device_token and the legacy status/reply columns.
 TASK_HISTORY_COLUMNS = (
     "id, title, body, context, logs, source, agent, app, "
-    "orca_terminal_handle, orca_worktree_id, orca_tab_id, orca_pane_key, "
-    "push_status, push_attempted_at, push_environment, apns_status_code, apns_reason, apns_id, "
+    "host_id, orca_terminal_handle, orca_worktree_id, orca_tab_id, orca_pane_key, "
+    "push_status, push_attempted_at, push_environment, apns_status_code, apns_reason, "
+    "deferred_release_reason, apns_id, "
     "created_at, updated_at"
 )
 
@@ -112,7 +115,7 @@ def _resolve_positive_env_number(name: str, default: float) -> float:
     return value
 
 
-def resolve_presence_settings() -> tuple[float, float, float]:
+def resolve_presence_settings() -> tuple[float, float, float, float]:
     """Resolve presence deferral thresholds at startup.
 
     Raises ValueError when any TAX_PRESENCE_* / TAX_DEFERRED_* setting is not
@@ -122,14 +125,13 @@ def resolve_presence_settings() -> tuple[float, float, float]:
         "TAX_PRESENCE_IDLE_THRESHOLD", DEFAULT_PRESENCE_IDLE_THRESHOLD_SECONDS
     )
     ttl_seconds = _resolve_positive_env_number("TAX_PRESENCE_TTL_SECONDS", DEFAULT_PRESENCE_TTL_SECONDS)
-    max_age_seconds = _resolve_positive_env_number(
-        "TAX_DEFERRED_MAX_AGE_SECONDS", DEFAULT_DEFERRED_MAX_AGE_SECONDS
-    )
-    return idle_threshold, ttl_seconds, max_age_seconds
+    max_age_seconds = _resolve_positive_env_number("TAX_DEFERRED_MAX_AGE_SECONDS", DEFAULT_DEFERRED_MAX_AGE_SECONDS)
+    away_debounce = _resolve_positive_env_number("TAX_AWAY_DEBOUNCE_SECONDS", DEFAULT_AWAY_DEBOUNCE_SECONDS)
+    return idle_threshold, ttl_seconds, max_age_seconds, away_debounce
 
 
 def init_db():
-    storage.initialize(DB_PATH)
+    storage.initialize(DB_PATH, default_host_id=DEFAULT_REMOTE_HOST_ID)
 
 
 async def retention_loop(retention_days: int) -> None:
@@ -152,11 +154,12 @@ async def retention_loop(retention_days: int) -> None:
 async def lifespan(app: FastAPI):
     # Invalid configuration must fail startup before the database is touched.
     store_content, retention_days = resolve_content_settings()
-    presence_idle_threshold, presence_ttl, deferred_max_age = resolve_presence_settings()
-    global PRESENCE_IDLE_THRESHOLD_SECONDS, PRESENCE_TTL_SECONDS, DEFERRED_MAX_AGE_SECONDS
+    presence_idle_threshold, presence_ttl, deferred_max_age, away_debounce = resolve_presence_settings()
+    global PRESENCE_IDLE_THRESHOLD_SECONDS, PRESENCE_TTL_SECONDS, DEFERRED_MAX_AGE_SECONDS, AWAY_DEBOUNCE_SECONDS
     PRESENCE_IDLE_THRESHOLD_SECONDS = presence_idle_threshold
     PRESENCE_TTL_SECONDS = presence_ttl
     DEFERRED_MAX_AGE_SECONDS = deferred_max_age
+    AWAY_DEBOUNCE_SECONDS = away_debounce
     init_db()
     # Startup maintenance (content purge + retention delete); a failure here
     # is a startup failure.
@@ -242,6 +245,11 @@ class DeviceTokenPayload(BaseModel):
     preferences: DevicePreferences = Field(default_factory=DevicePreferences)
 
 
+class TaskReadPayload(BaseModel):
+    host_id: str = Field(min_length=1, max_length=256)
+    orca_terminal_handle: str = Field(min_length=1, max_length=1024)
+
+
 def db_conn():
     return storage.connect(DB_PATH)
 
@@ -292,7 +300,8 @@ async def send_apns(
         conn = db_conn()
         conn.execute(
             "UPDATE tasks SET push_status = ?, push_attempted_at = ?, push_environment = ?, "
-            "apns_status_code = ?, apns_reason = ?, apns_id = ?, updated_at = ? WHERE id = ?",
+            "apns_status_code = ?, apns_reason = ?, apns_id = ?, updated_at = ? "
+            "WHERE id = ? AND push_status IN ('queued', 'sending')",
             (
                 result.status,
                 now_iso(),
@@ -362,19 +371,78 @@ def presence_is_active(host_id: str) -> bool:
     return datetime.now(timezone.utc) - updated_at <= timedelta(seconds=PRESENCE_TTL_SECONDS)
 
 
+def presence_decision(host_id: str) -> tuple[bool, str]:
+    """Return the away decision and its diagnostic reason from one snapshot."""
+    conn = db_conn()
+    try:
+        row = storage.get_host_presence(conn, host_id)
+    finally:
+        conn.close()
+    if row is None:
+        return True, "presence_missing"
+    now = datetime.now(timezone.utc)
+    updated_at = storage._parse_utc(row["updated_at"])
+    if updated_at is None:
+        return True, "presence_missing"
+    if now - updated_at > timedelta(seconds=PRESENCE_TTL_SECONDS):
+        return True, "presence_stale"
+    if row["screen_locked"]:
+        return True, "screen_locked"
+    if row["active"] == 1:
+        return False, "away_idle"
+    last_active_at = storage._parse_utc(row["last_active_at"])
+    if last_active_at is None:
+        return True, "away_idle"
+    return now - last_active_at >= timedelta(seconds=AWAY_DEBOUNCE_SECONDS), "away_idle"
+
+
+def deferred_release_reason(host_id: str) -> str:
+    return presence_decision(host_id)[1]
+
+
+def user_has_left(host_id: str) -> bool:
+    """True once the user's absence is confirmed enough to flush parked pushes.
+
+    Absence is treated as confirmed when presence data is missing, stale
+    (older than PRESENCE_TTL_SECONDS) or unparseable — the immediate-delivery
+    fallback — or when a fresh heartbeat reports inactivity that has been
+    sustained for AWAY_DEBOUNCE_SECONDS since the last active heartbeat.
+    The debounce absorbs brief input pauses (for example reading a response
+    without touching the mouse) that cross the idle threshold momentarily.
+    """
+    conn = db_conn()
+    try:
+        row = storage.get_host_presence(conn, host_id)
+    finally:
+        conn.close()
+    if row is None:
+        return True
+    updated_at = storage._parse_utc(row["updated_at"])
+    if updated_at is None or datetime.now(timezone.utc) - updated_at > timedelta(seconds=PRESENCE_TTL_SECONDS):
+        return True
+    if row["active"] == 1:
+        return False
+    last_active_at = storage._parse_utc(row["last_active_at"])
+    if last_active_at is None:
+        # Inactive without a known last-active heartbeat: nothing to debounce.
+        return True
+    return datetime.now(timezone.utc) - last_active_at >= timedelta(seconds=AWAY_DEBOUNCE_SECONDS)
+
+
 async def flush_due_deferred_tasks() -> dict[str, int]:
     """Deliver or expire tasks parked with push_status='deferred'.
 
     A deferred row older than DEFERRED_MAX_AGE_SECONDS is skipped as expired
     without a push. Every remaining deferred row is delivered through the
-    regular APNs path once the user has left the Mac: either a fresh heartbeat
-    reports inactivity, or no (fresh) presence data exists — which restores
-    the immediate-delivery behaviour.
+    regular APNs path once the user's absence is confirmed (user_has_left):
+    either a fresh heartbeat has reported inactivity for the away debounce
+    window, or no (fresh) presence data exists — which restores the
+    immediate-delivery behaviour.
     """
     conn = db_conn()
     try:
         rows = conn.execute(
-            "SELECT id, device_token, title, body, source, agent, app, "
+            "SELECT id, device_token, title, body, source, agent, app, host_id, "
             "orca_terminal_handle, orca_worktree_id, created_at "
             "FROM tasks WHERE push_status = 'deferred'"
         ).fetchall()
@@ -382,15 +450,32 @@ async def flush_due_deferred_tasks() -> dict[str, int]:
         conn.close()
 
     now = datetime.now(timezone.utc)
-    # One presence snapshot per flush cycle; rows park or deliver together.
-    user_away = not presence_is_active(DEFAULT_REMOTE_HOST_ID)
+    # One presence snapshot per host is used for both the decision and its audit reason.
+    presence_by_host: dict[str, tuple[bool, str]] = {}
+    for row in rows:
+        host_id = row["host_id"] or DEFAULT_REMOTE_HOST_ID
+        if host_id not in presence_by_host:
+            presence_by_host[host_id] = presence_decision(host_id)
     expired: list[str] = []
     delivered = 0
     for row in rows:
         created_at = storage._parse_utc(row["created_at"])
         if created_at is not None and now - created_at > timedelta(seconds=DEFERRED_MAX_AGE_SECONDS):
             expired.append(row["id"])
-        elif user_away:
+        elif presence_by_host[row["host_id"] or DEFAULT_REMOTE_HOST_ID][0]:
+            host_id = row["host_id"] or DEFAULT_REMOTE_HOST_ID
+            conn = db_conn()
+            try:
+                claimed = conn.execute(
+                    "UPDATE tasks SET push_status = 'sending', deferred_release_reason = ?, updated_at = ? "
+                    "WHERE id = ? AND push_status = 'deferred'",
+                    (presence_by_host[host_id][1], now_iso(), row["id"]),
+                ).rowcount
+                conn.commit()
+            finally:
+                conn.close()
+            if not claimed:
+                continue
             await send_apns(
                 row["device_token"],
                 row["title"] or "",
@@ -399,7 +484,7 @@ async def flush_due_deferred_tasks() -> dict[str, int]:
                 row["app"] or "",
                 row["source"] or "",
                 row["agent"] or "",
-                DEFAULT_REMOTE_HOST_ID,
+                host_id,
                 row["orca_worktree_id"] or "",
                 row["orca_terminal_handle"] or "",
             )
@@ -498,10 +583,10 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
     try:
         conn.execute(
             "INSERT INTO tasks "
-            "(id, device_token, title, body, context, logs, source, agent, app, "
+            "(id, device_token, title, body, context, logs, source, agent, app, host_id, "
             "orca_terminal_handle, orca_worktree_id, orca_tab_id, orca_pane_key, push_status, "
             "push_environment, apns_reason, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 task_id,
                 device_token or "",
@@ -512,6 +597,7 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
                 payload.source,
                 payload.agent,
                 payload.app,
+                host_id,
                 payload.orca_terminal_handle,
                 payload.orca_worktree_id,
                 payload.orca_tab_id,
@@ -556,6 +642,36 @@ async def push(payload: PushPayload, background_tasks: BackgroundTasks):
     }
 
 
+@app.post("/task/{task_id}/read", dependencies=[Depends(require_api_key)])
+async def mark_task_read(task_id: str):
+    conn = db_conn()
+    try:
+        changed = conn.execute(
+            "UPDATE tasks SET push_status = 'skipped', apns_reason = 'read_on_mac', updated_at = ? "
+            "WHERE id = ? AND push_status = 'deferred'",
+            (now_iso(), task_id),
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "marked": bool(changed)}
+
+
+@app.post("/tasks/read", dependencies=[Depends(require_api_key)])
+async def mark_terminal_read(payload: TaskReadPayload):
+    conn = db_conn()
+    try:
+        changed = conn.execute(
+            "UPDATE tasks SET push_status = 'skipped', apns_reason = 'read_on_iphone', updated_at = ? "
+            "WHERE push_status = 'deferred' AND host_id = ? AND orca_terminal_handle = ?",
+            (now_iso(), payload.host_id, payload.orca_terminal_handle),
+        ).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": True, "marked": changed}
+
+
 @app.post("/host-activity", dependencies=[Depends(require_api_key)])
 async def host_activity(payload: HostActivityPayload):
     active = payload.idle_seconds < PRESENCE_IDLE_THRESHOLD_SECONDS and not payload.screen_locked
@@ -585,10 +701,9 @@ async def get_task(task_id: str):
         raise HTTPException(status_code=404, detail="task not found")
     return {"ok": True, "task": row_to_dict(row)}
 
+
 @app.get("/tasks", dependencies=[Depends(require_api_key)])
-async def list_tasks(
-    limit: int = Query(default=50, ge=1, le=500), offset: int = Query(default=0, ge=0)
-):
+async def list_tasks(limit: int = Query(default=50, ge=1, le=500), offset: int = Query(default=0, ge=0)):
     conn = db_conn()
     rows = conn.execute(
         f"SELECT {TASK_HISTORY_COLUMNS} FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?",
@@ -637,8 +752,8 @@ async def diagnostic_push_status(task_id: str):
     conn = db_conn()
     try:
         row = conn.execute(
-            "SELECT id, push_status, push_attempted_at, push_environment, apns_status_code, "
-            "apns_reason, apns_id, device_token, source, created_at, updated_at "
+            "SELECT id, host_id, push_status, push_attempted_at, push_environment, apns_status_code, "
+            "apns_reason, deferred_release_reason, apns_id, device_token, source, created_at, updated_at "
             "FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
